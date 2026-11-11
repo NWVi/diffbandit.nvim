@@ -7,6 +7,12 @@ local M = {}
 -- not take focus. Older Neovim versions reject focusable/mouse for splits, so
 -- fall back to a plain split when the first attempt fails.
 function M.open_unfocusable_win(buf, anchor_win, opts)
+  return M.open_helper_win(buf, anchor_win, vim.tbl_extend("force", opts or {}, { focusable = false }))
+end
+
+-- Open a mouse-inert helper split; `opts.focusable` (default false) decides
+-- whether winnr() and wincmd may land on it.
+function M.open_helper_win(buf, anchor_win, opts)
   if not buf then
     return nil
   end
@@ -18,13 +24,86 @@ function M.open_unfocusable_win(buf, anchor_win, opts)
     height = opts.height,
   }
   local ok, win = pcall(vim.api.nvim_open_win, buf, false, vim.tbl_extend("force", base, {
-    focusable = false,
+    focusable = opts.focusable == true,
     mouse = false,
   }))
   if ok then
     return win
   end
   return vim.api.nvim_open_win(buf, false, base)
+end
+
+
+-- Screen box of a window, winbar included, in 1-based screen cells.
+local function win_box(win)
+  local info = vim.fn.getwininfo(win)[1]
+  return {
+    top = info.winrow,
+    bottom = info.winrow + (info.winbar or 0) + info.height - 1,
+    left = info.wincol,
+    right = info.wincol + info.width - 1,
+  }
+end
+
+-- wincmd direction that leads from box `from` to box `to`.
+local function direction_between(from, to)
+  if to.right < from.left then
+    return "h"
+  elseif to.left > from.right then
+    return "l"
+  elseif to.bottom < from.top then
+    return "k"
+  end
+  return "j"
+end
+
+-- Nearest split past `box` in `direction` that spans line or column `anchor`.
+local function neighbor(box, direction, anchor)
+  local best, best_box
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.api.nvim_win_get_config(win).relative == "" then
+      local b = win_box(win)
+      local spans = (direction == "h" or direction == "l")
+          and b.top <= anchor and anchor <= b.bottom
+        or b.left <= anchor and anchor <= b.right
+      local closer
+      if direction == "h" then
+        closer = b.right < box.left and (not best_box or b.right > best_box.right)
+      elseif direction == "l" then
+        closer = b.left > box.right and (not best_box or b.left < best_box.left)
+      elseif direction == "k" then
+        closer = b.bottom < box.top and (not best_box or b.bottom > best_box.bottom)
+      else
+        closer = b.top > box.bottom and (not best_box or b.top < best_box.top)
+      end
+      if spans and closer then
+        best, best_box = win, b
+      end
+    end
+  end
+  return best, best_box
+end
+
+-- Where focus goes after moving from `from` into helper `win`; `from` at the edge.
+function M.step_past_helper(win, from, is_helper, redirect)
+  if not (from and from ~= win and vim.api.nvim_win_is_valid(from) and vim.api.nvim_win_is_valid(win))
+      or is_helper(from) then
+    return nil
+  end
+  local from_box, box = win_box(from), win_box(win)
+  local direction = direction_between(from_box, box)
+  local redirected = redirect and redirect(win, direction)
+  if redirected and vim.api.nvim_win_is_valid(redirected) then
+    return redirected
+  end
+  local anchor = (direction == "h" or direction == "l")
+      and math.max(from_box.top, box.top)
+    or math.max(from_box.left, box.left)
+  local next_win
+  repeat
+    next_win, box = neighbor(box, direction, anchor)
+  until not next_win or not is_helper(next_win)
+  return next_win or from
 end
 
 --- Key for the parts of a tabpage's layout DiffBandit does not own: the

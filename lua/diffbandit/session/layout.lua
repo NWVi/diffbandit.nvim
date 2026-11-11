@@ -225,16 +225,19 @@ local function open_windows(session)
   local connector_win
   local right_num_win
 
+  -- winnr() misjudges neighbors past unfocusable splits, so inner helpers stay
+  -- focusable and the WinEnter handler moves focus past them.
   local function open_gutter_win(buf, anchor_win, width)
-    return layout.open_unfocusable_win(buf, anchor_win, { width = width })
+    return layout.open_helper_win(buf, anchor_win, { width = width, focusable = true })
   end
 
+  -- The right sidecar stays unfocusable so the right pane reads as the edge.
   local function open_sidecar_win(buf, anchor_win, split, width)
-    return layout.open_unfocusable_win(buf, anchor_win, { split = split, width = width })
+    return layout.open_helper_win(buf, anchor_win, { split = split, width = width, focusable = split ~= "right" })
   end
 
   local function open_status_win(buf, anchor_win, split)
-    return layout.open_unfocusable_win(buf, anchor_win, { split = split })
+    return layout.open_helper_win(buf, anchor_win, { split = split, focusable = true })
   end
 
   if session.panel_enabled then

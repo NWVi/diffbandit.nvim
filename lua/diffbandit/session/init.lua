@@ -406,24 +406,17 @@ function Session:setup_autocmds()
         end
         self.last_source_win = self.right_win
         self.last_source_side = "right"
-      elseif win == self.left_num_win
-          or win == self.left_overview_win
-          or win == self.connector_win
-          or win == self.right_num_win
-          or win == self.right_overview_win
-          or win == self.left_header_win
-          or win == self.center_header_win
-          or win == self.right_header_win then
+      elseif self:is_helper_win(win) then
+        local from = vim.fn.win_getid(vim.fn.winnr("#"))
         vim.schedule(function()
           if not self.disposed then
-            local target
-            if self.last_source_side == "left" then
-              target = self.right_win
-            elseif self.last_source_side == "right" then
-              target = self.left_win
-            else
-              target = self.right_win
-            end
+            local target = layout.step_past_helper(win, from, function(w)
+              return self:is_helper_win(w)
+            end, function(entered, direction)
+              if direction == "h" or direction == "l" then
+                return self:header_pane(entered)
+              end
+            end) or (self.last_source_side == "right" and self.left_win or self.right_win)
             if target and vim.api.nvim_win_is_valid(target) then
               pcall(vim.api.nvim_set_current_win, target)
             end
@@ -1136,6 +1129,32 @@ function Session:clear_buffer_paint_namespaces(buf)
       pcall(vim.api.nvim_buf_clear_namespace, buf, ns, 0, -1)
     end
   end
+end
+
+-- Gutter, overview sidecar, or status header window of this session.
+function Session:is_helper_win(win)
+  return win ~= nil and (win == self.left_num_win
+    or win == self.left_overview_win
+    or win == self.connector_win
+    or win == self.right_num_win
+    or win == self.right_overview_win
+    or win == self.left_header_win
+    or win == self.center_header_win
+    or win == self.right_header_win)
+end
+
+-- Source pane under a status header window, or nil for other windows.
+function Session:header_pane(win)
+  if win == nil then
+    return nil
+  elseif win == self.left_header_win then
+    return self.left_win
+  elseif win == self.right_header_win then
+    return self.right_win
+  elseif win == self.center_header_win then
+    return self.last_source_win
+  end
+  return nil
 end
 
 function Session:dispose()
