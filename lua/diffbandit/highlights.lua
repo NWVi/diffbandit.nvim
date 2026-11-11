@@ -425,11 +425,20 @@ local function apply_diff_variants(config)
   apply_theme_overrides(theme)
 end
 
+-- Panel row of the file shown in the diff. Resolved to concrete colors since
+-- the panel window remaps CursorLine to a blank group.
+local function apply_panel_current()
+  local ok, visual = pcall(vim.api.nvim_get_hl, 0, { name = "Visual", link = false })
+  local bg = ok and visual.bg or nil
+  apply_group("DiffBanditPanelCurrent", { bg = bg, reverse = bg == nil, bold = true })
+end
+
 function M.apply(config)
   for group, opts in pairs(base_defaults) do
     apply_group(group, opts)
   end
   apply_diff_variants(config)
+  apply_panel_current()
 end
 
 return M

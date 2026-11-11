@@ -261,9 +261,14 @@ local function apply_nav_highlights(session)
     if row.type == "section" then
       vim.api.nvim_buf_add_highlight(panel.nav_buf, session.ns, "DiffBanditStatusAccent", line - 1, 0, -1)
     elseif row.type == "file" then
-      local start_col = row.name_col or 0
-      local end_col = row.name_end_col or -1
-      vim.api.nvim_buf_add_highlight(panel.nav_buf, session.ns, row_highlight(row.entry), line - 1, start_col, end_col)
+      if row.index == session.file_queue_index then
+        -- Current row is one solid band, without the diff tint on the name
+        vim.api.nvim_buf_set_extmark(panel.nav_buf, session.ns, line - 1, 0, { line_hl_group = "DiffBanditPanelCurrent" })
+      else
+        local start_col = row.name_col or 0
+        local end_col = row.name_end_col or -1
+        vim.api.nvim_buf_add_highlight(panel.nav_buf, session.ns, row_highlight(row.entry), line - 1, start_col, end_col)
+      end
     end
   end
 end
