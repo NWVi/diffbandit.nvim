@@ -113,6 +113,112 @@ T["commit panel"] = function()
   state.diff_contains(repo, "worktree", "alpha.txt", "alpha changed", "panel commit should leave unstaged alpha change")
 end
 
+-- Issue #39: with preview_on_cursor off, j/k only move the cursor and <CR>
+-- loads the selected file and focuses its diff.
+T["enter opens the selected file without preview on cursor"] = function()
+  local dir = child_mod.case_dir("git-panel-no-preview")
+  local repo = state.init_repo(dir .. "/panel-no-preview-repo")
+  state.write(repo .. "/alpha.txt", { "alpha base" })
+  state.write(repo .. "/beta.txt", { "beta base" })
+  state.git(repo, { "add", "alpha.txt", "beta.txt" })
+  state.git(repo, { "commit", "-m", "baseline" })
+  state.write(repo .. "/alpha.txt", { "alpha changed" })
+  state.write(repo .. "/beta.txt", { "beta changed" })
+
+  child:start({ lines = 18, cwd = repo })
+  child:lua("require('diffbandit').setup({ git = { panel = { preview_on_cursor = false } } })")
+  child:cmd("DiffBanditCommitPanel"):settle()
+  child:keys("j")
+  child:settle()
+  local moved = panel_state(dir, "no-preview-after-j")
+  child:keys("<CR>")
+  child:settle()
+  local opened = panel_state(dir, "no-preview-after-enter")
+  child:lua([[
+    local session = require("diffbandit.state").sessions[vim.api.nvim_get_current_tabpage()]
+    require("diffbandit.panel").focus_nav(session)
+  ]])
+  child:keys("j")
+  child:settle()
+  local moved_again = panel_state(dir, "no-preview-after-second-j")
+  child:keys("<CR>")
+  child:settle()
+  local opened_again = panel_state(dir, "no-preview-after-second-enter")
+  child:stop()
+
+  contains(moved, "queue_index=0", "j should not preview the file")
+  contains(moved, "selected_path=alpha.txt", "j selects alpha")
+  contains(opened, "surface=session", "<CR> loads the selected file into a diff")
+  contains(opened, "queue_index=1", "<CR> opens alpha")
+  contains(opened, "focus=right", "<CR> focuses the diff")
+  contains(moved_again, "focus=panel", "back in the file list")
+  contains(moved_again, "queue_index=1", "j still does not preview")
+  contains(moved_again, "selected_path=beta.txt", "j selects beta")
+  contains(opened_again, "queue_index=2", "<CR> opens beta")
+  contains(opened_again, "focus=right", "<CR> focuses beta's diff")
+end
+
+-- Issue #47: J/K in the panel scroll the previewed diff half a page while
+-- the cursor stays in the panel; the scroll lock moves the other pane.
+T["J and K scroll the diff from the panel"] = function()
+  local dir = child_mod.case_dir("git-panel-scroll-diff")
+  local repo = state.init_repo(dir .. "/panel-scroll-diff-repo")
+  local base = {}
+  for i = 1, 200 do
+    base[i] = "line " .. i
+  end
+  state.write(repo .. "/long.txt", base)
+  state.git(repo, { "add", "long.txt" })
+  state.git(repo, { "commit", "-m", "baseline" })
+  local changed = vim.deepcopy(base)
+  changed[2] = "line 2 changed"
+  changed[190] = "line 190 changed"
+  state.write(repo .. "/long.txt", changed)
+
+  child:start({ lines = 24, cwd = repo })
+  child:cmd("DiffBanditCommitPanel"):settle()
+  child:keys("j")
+  child:settle()
+  local function view()
+    return child:lua([[
+      local session = require("diffbandit.state").sessions[vim.api.nvim_get_current_tabpage()]
+      local function top(win)
+        return vim.api.nvim_win_call(win, function() return vim.fn.line("w0") end)
+      end
+      return {
+        focus_panel = vim.api.nvim_get_current_win() == session.panel.nav_win,
+        left = top(session.left_win),
+        right = top(session.right_win),
+      }
+    ]])
+  end
+  local before = view()
+  child:keys("J")
+  child:settle()
+  local down = view()
+  child:keys("2J")
+  child:settle()
+  local down_more = view()
+  child:keys("3K")
+  child:settle()
+  local up = view()
+  child:stop()
+
+  MiniTest.expect.equality(before.focus_panel, true)
+  MiniTest.expect.equality(down.focus_panel, true)
+  if not (down.right > before.right) then
+    fail("panel J should scroll the right pane", vim.inspect({ before = before, down = down }))
+  end
+  MiniTest.expect.equality(down.left, down.right)
+  if not (down_more.right > down.right) then
+    fail("panel 2J should scroll further", vim.inspect({ down = down, down_more = down_more }))
+  end
+  MiniTest.expect.equality(down_more.left, down_more.right)
+  MiniTest.expect.equality(up.right, before.right)
+  MiniTest.expect.equality(up.left, before.left)
+  MiniTest.expect.equality(up.focus_panel, true)
+end
+
 T["panel file actions"] = function()
   local dir = child_mod.case_dir("git-panel-file-actions")
   local repo = state.init_repo(dir .. "/panel-file-actions-repo")

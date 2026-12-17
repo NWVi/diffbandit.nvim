@@ -36,16 +36,28 @@ local repo_root = vim.fn.fnamemodify(test_dir .. "/..", ":p"):gsub("/$", "")
 local specs = {
   "00_harness.lua",
   "10_connector.lua",
+  "12_eol.lua",
   "15_running.lua",
+  "16_events.lua",
   "20_git_merge.lua",
   "25_launcher.lua",
   "27_keyhelp.lua",
   "30_session_snap.lua",
+  "31_editable_left.lua",
   "32_document_cache.lua",
+  "34_open_file.lua",
   "35_render_recovery.lua",
+  "36_orig.lua",
+  "37_native_diff.lua",
+  "39_commands.lua",
   "40_oracle.lua",
   "45_kitty.lua",
   "46_kitty_tmux.lua",
+  "50_jj.lua",
+  "52_hg.lua",
+  "65_workspaces.lua",
+  "70_history_ops.lua",
+  "75_pr_review.lua",
 }
 
 -- DIFFBANDIT_SPECS=20,45 runs only specs whose numeric prefix is listed

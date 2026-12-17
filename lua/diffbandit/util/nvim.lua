@@ -16,21 +16,43 @@ function M.notify_warn(msg, prefix)
   notify(msg, vim.log.levels.WARN, prefix)
 end
 
+-- Open a new tab for a view and wipe the empty buffer :tabnew made once the
+-- view replaces it. An autocmd (a dashboard, a session plugin) can put another
+-- buffer in the new tab, so only an unnamed, unmodified normal buffer is wiped.
+function M.open_tab()
+  vim.cmd("tabnew")
+  local buf = vim.api.nvim_get_current_buf()
+  if vim.api.nvim_buf_get_name(buf) == ""
+      and vim.bo[buf].buftype == ""
+      and not vim.bo[buf].modified then
+    vim.bo[buf].bufhidden = "wipe"
+  end
+end
+
 function M.set_buffer_options(buf, opts)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
   end
   for key, value in pairs(opts or {}) do
     if value ~= nil then
-      vim.api.nvim_set_option_value(key, value, { buf = buf })
+      if key == "filetype" then
+        if vim.api.nvim_get_option_value(key, { buf = buf }) ~= value then
+          vim.api.nvim_set_option_value(key, value, { buf = buf })
+        end
+      else
+        vim.api.nvim_set_option_value(key, value, { buf = buf })
+      end
     end
   end
 end
 
+-- Set window-local options on one of DiffBandit's own windows, marking it as
+-- such so its look is not reset as a leak (util/window_options).
 function M.set_window_options(win, opts)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return
   end
+  require("diffbandit.util.window_options").mark(win)
   for key, value in pairs(opts or {}) do
     vim.api.nvim_set_option_value(key, value, { scope = "local", win = win })
   end
@@ -106,6 +128,23 @@ function M.set_win_view_topline(win, topline, opts)
     -- were synced and without a WinScrolled to bring them along.
     vim.fn.line("w0")
   end)
+end
+
+--- Windows a WinScrolled event covers. <amatch> names only the first: one
+--- scroll moves every 'scrollbind' window at once, sidecars included. An
+--- event fired by hand carries no v:event, so fall back to <amatch>.
+function M.scrolled_wins(event)
+  local wins = {}
+  for key in pairs(vim.v.event or {}) do
+    local win = tonumber(key)
+    if win then
+      wins[#wins + 1] = win
+    end
+  end
+  if #wins == 0 then
+    wins[1] = tonumber(event and event.match)
+  end
+  return wins
 end
 
 function M.get_win_view_topline(win)

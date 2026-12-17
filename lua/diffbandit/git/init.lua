@@ -5,11 +5,35 @@ local git_sources = require("diffbandit.git.sources")
 
 local M = {}
 
+M.CAPABILITIES = {
+  kind = "git",
+  label = "Git",
+  hunk_stage = true,
+  hunk_discard = true,
+  file_stage = true,
+  stashes = true,
+  reflog = true,
+  ops = false,
+  interactive_rebase = true,
+  cherry_pick = true,
+  revert = true,
+  reset = true,
+  jj_ops = false,
+  branch_delete = true,
+  branch_force_delete = true,
+  branch_merge = true,
+  branch_rebase = true,
+  branch_label = "branch",
+  remotes = true,
+}
+
 -- Subcommands that never change the index, refs, or worktree. Every other
 -- command bumps `generation`, which invalidates stage snapshots taken before
 -- it (see take_stage_snapshot).
 local READ_ONLY = {
   ["rev-parse"] = true,
+  ["rev-list"] = true,
+  ["symbolic-ref"] = true,
   diff = true,
   ["ls-files"] = true,
   ["ls-tree"] = true,
@@ -19,6 +43,7 @@ local READ_ONLY = {
   ["merge-base"] = true,
   ["name-rev"] = true,
   ["cat-file"] = true,
+  status = true,
 }
 local generation = 0
 
@@ -131,6 +156,49 @@ end
 
 local is_absolute = document.is_absolute_path
 
+local fugitive = require("diffbandit.git.fugitive")
+
+local function work_tree_of_git_dir(git_dir)
+  local parent = git_dir:match("^(.*)/%.git/?$")
+  if parent then
+    return parent
+  end
+  -- A linked worktree's git dir names its work tree's .git file.
+  local fd = io.open(git_dir .. "/gitdir", "r")
+  if fd then
+    local dot_git = fd:read("*l")
+    fd:close()
+    if dot_git and dot_git ~= "" then
+      return (dot_git:gsub("/%.git/?$", ""))
+    end
+  end
+  -- Submodules and core.worktree: only git knows.
+  local output = vim.fn.systemlist({ "git", "--git-dir=" .. git_dir, "rev-parse", "--show-toplevel" })
+  if vim.v.shell_error == 0 and output[1] and output[1] ~= "" then
+    return output[1]
+  end
+  return nil
+end
+
+-- A buffer name that is a URL rather than a file. Returns nil for a plain path;
+-- otherwise { file, work_tree }, either of which may be nil. vim-fugitive names
+-- its buffers fugitive://<git dir>//<stage or commit>[/<path>], and its status
+-- buffer has no path. Other schemes (term://, oil://) say nothing about git.
+local function buffer_url(name)
+  if not name or not name:match("^%a[%w+.-]*://") then
+    return nil
+  end
+  local parsed = fugitive.parse_url(name)
+  if not parsed then
+    return {}
+  end
+  local work_tree = work_tree_of_git_dir(parsed.git_dir)
+  return {
+    work_tree = work_tree,
+    file = work_tree and parsed.path and (work_tree .. "/" .. parsed.path) or nil,
+  }
+end
+
 local function path_dir(path)
   if not path or path == "" then
     local uv = vim.uv or vim.loop
@@ -171,6 +239,10 @@ end
 -- A process spawn is most of the cost of opening a view, so the root comes
 -- from the filesystem when it can; git answers the unusual cases.
 function M.find_root(start)
+  local url = buffer_url(start)
+  if url then
+    start = url.work_tree
+  end
   local dir = path_dir(start)
   local discovered = discover_root(dir)
   if discovered then
@@ -185,15 +257,45 @@ end
 
 local function current_buffer_path()
   local name = vim.api.nvim_buf_get_name(0)
-  if name ~= "" then
-    return name
+  if name == "" then
+    return nil
   end
-  return nil
+  local url = buffer_url(name)
+  if url then
+    if url.file or not url.work_tree then
+      return url.file
+    end
+    -- fugitive's status buffer: the file under the cursor.
+    local target = fugitive.status_target()
+    return target and target.path and (url.work_tree .. "/" .. target.path) or nil
+  end
+  return name
+end
+
+function M.current_file()
+  return current_buffer_path()
+end
+
+-- Where to look for the repository: the current file, or the work tree of a
+-- buffer that belongs to one without being a file (fugitive's status).
+local function current_buffer_start()
+  local url = buffer_url(vim.api.nvim_buf_get_name(0))
+  if url then
+    return url.work_tree
+  end
+  return current_buffer_path()
 end
 
 local function relpath(root, path)
   if not path or path == "" then
     return nil
+  end
+  local url = buffer_url(path)
+  if url then
+    path = url.file
+    if not path then
+      return nil
+    end
   end
   local abs = realpath(path) or vim.fn.fnamemodify(path, ":p")
   local root_abs = realpath(root) or vim.fn.fnamemodify(root, ":p")
@@ -520,23 +622,6 @@ local function entry_uses_modified_buffer(root, entry)
     or false
 end
 
-local function read_worktree(root, path, use_buffer)
-  local full_path = abs_path(root, path)
-  if use_buffer ~= false then
-    local bufnr = find_loaded_buffer(full_path)
-    if bufnr and vim.api.nvim_get_option_value("modified", { buf = bufnr }) then
-      local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-      return text.to_text(lines), nil, "buffer"
-    end
-  end
-
-  local ok, lines = pcall(vim.fn.readfile, full_path)
-  if not ok then
-    return nil, string.format("unable to read worktree file: %s", full_path)
-  end
-  return text.to_text(lines), nil, "working tree"
-end
-
 local function read_worktree_raw(root, path)
   local full_path = abs_path(root, path)
   local uv = vim.uv or vim.loop
@@ -554,6 +639,28 @@ local function read_worktree_raw(root, path)
     return nil, tostring(read_err or ("unable to read worktree file: " .. full_path))
   end
   return data, nil
+end
+
+-- The worktree file as stored, or the text a modified loaded buffer would
+-- write (its lines in the buffer's 'fileformat' and 'endofline').
+local function read_worktree(root, path, use_buffer)
+  local full_path = abs_path(root, path)
+  if use_buffer ~= false then
+    local bufnr = find_loaded_buffer(full_path)
+    if bufnr and vim.api.nvim_get_option_value("modified", { buf = bufnr }) then
+      local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      if #lines == 1 and lines[1] == "" then
+        lines = {}
+      end
+      return text.encode(lines, text.buffer_format(bufnr, lines)), nil, "buffer"
+    end
+  end
+
+  local data, err = read_worktree_raw(root, path)
+  if not data then
+    return nil, err
+  end
+  return data, nil, "working tree"
 end
 
 -- Blobs already read for the file being loaded (see sources_for_entry).
@@ -728,7 +835,7 @@ function M.queue(opts, config)
   local start = normalized.root
     or normalized.path
     or (normalized.scope == "current" and normalized.pathspecs and normalized.pathspecs[1])
-    or current_buffer_path()
+    or current_buffer_start()
     or uv.cwd()
   local root, root_err = M.find_root(start)
   if not root then
@@ -772,6 +879,7 @@ function M.queue(opts, config)
 
   local queue = {
     kind = "git",
+    vcs = "git",
     root = root,
     opts = normalized,
     entries = entries,
@@ -811,15 +919,40 @@ function M.root(opts)
   local uv = vim.uv or vim.loop
   local start = opts.root
     or opts.path
-    or current_buffer_path()
+    or current_buffer_start()
     or uv.cwd()
   return M.find_root(start)
+end
+
+local function parse_upstream_track(raw)
+  local trimmed = vim.trim(raw or ""):gsub("^%[", ""):gsub("%]$", "")
+  if trimmed == "" then
+    return "", 0, 0
+  end
+  if trimmed == "gone" then
+    return "gone", 0, 0
+  end
+  local parts = {}
+  local ahead, behind = 0, 0
+  for _, piece in ipairs(vim.split(trimmed, ",", { plain = true, trimempty = true })) do
+    local p = vim.trim(piece)
+    local a = p:match("^ahead%s+(%d+)$")
+    local b = p:match("^behind%s+(%d+)$")
+    if a then
+      ahead = tonumber(a) or 0
+      parts[#parts + 1] = "↑" .. a
+    elseif b then
+      behind = tonumber(b) or 0
+      parts[#parts + 1] = "↓" .. b
+    end
+  end
+  return table.concat(parts, " "), ahead, behind
 end
 
 function M.list_branches(root)
   local output, err = git_output(root, {
     "for-each-ref",
-    "--format=%(HEAD)%09%(refname)%09%(refname:short)%09%(objectname:short)%09%(upstream:short)",
+    "--format=%(HEAD)%09%(refname)%09%(refname:short)%09%(objectname:short)%09%(committerdate:unix)%09%(authorname)%09%(upstream:short)%09%(upstream:track)%09%(contents:subject)",
     "refs/heads",
     "refs/remotes",
   })
@@ -829,13 +962,26 @@ function M.list_branches(root)
 
   local branches = {}
   for _, line in ipairs(text.split_lines(output)) do
-    local current, refname, name, oid, upstream = line:match("^([%* ])\t([^\t]*)\t([^\t]*)\t([^\t]*)\t?(.*)$")
+    local fields = split_char(line, "\t")
+    local current = fields[1]
+    local refname = fields[2]
+    local name = fields[3]
+    local oid = fields[4]
     if name and name ~= "" and not name:match("/HEAD$") then
+      local upstream = fields[7] and vim.trim(fields[7]) or ""
+      local track, ahead_up, behind_up = parse_upstream_track(fields[8])
       branches[#branches + 1] = {
         refname = refname,
         name = name,
         oid = oid ~= "" and oid or nil,
+        short_hash = oid ~= "" and oid or nil,
+        time = tonumber(fields[5]),
+        author = fields[6] and vim.trim(fields[6]) or "",
         upstream = upstream ~= "" and upstream or nil,
+        track = track,
+        ahead_upstream = ahead_up,
+        behind_upstream = behind_up,
+        subject = fields[9] or "",
         current = current == "*",
         remote = refname and refname:match("^refs/remotes/") ~= nil,
       }
@@ -845,24 +991,64 @@ function M.list_branches(root)
     if a.current ~= b.current then
       return a.current == true
     end
+    if a.remote ~= b.remote then
+      return a.remote ~= true
+    end
     return (a.name or "") < (b.name or "")
   end)
   return branches, nil
 end
 
+-- Fields of one log record, in format order. %D is the ref decoration
+-- ("HEAD -> main, origin/main, tag: v1"); %at the author time as a unix
+-- timestamp, which the log view turns into a compact age.
+local LOG_FORMAT = "%H%x1f%h%x1f%P%x1f%an%x1f%ad%x1f%at%x1f%D%x1f%s%x1e"
+
 local function log_format_args()
   return {
-    "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%ad%x1f%s%x1e",
+    "--pretty=format:" .. LOG_FORMAT,
     "--date=short",
   }
 end
 
-function M.log(root, opts)
-  opts = opts or {}
-  local args = { "log" }
-  vim.list_extend(args, log_format_args())
+local function parse_refs(decoration)
+  local refs = {}
+  for _, ref in ipairs(vim.split(decoration or "", ", ", { plain = true, trimempty = true })) do
+    refs[#refs + 1] = vim.trim(ref)
+  end
+  return refs
+end
+
+local function parse_log(output)
+  local commits = {}
+  for _, record in ipairs(split_char(output, "\30")) do
+    record = vim.trim(record)
+    if record ~= "" then
+      local fields = split_char(record, "\31")
+      commits[#commits + 1] = {
+        hash = fields[1],
+        short_hash = fields[2],
+        parents = fields[3] and vim.split(fields[3], " ", { plain = true, trimempty = true }) or {},
+        author = fields[4],
+        date = fields[5],
+        time = tonumber(fields[6]),
+        refs = parse_refs(fields[7]),
+        subject = fields[8],
+      }
+    end
+  end
+  return commits
+end
+
+-- The revision and path arguments shared by the log and its stats pass, so
+-- both walk the same commits.
+local function append_log_selection(args, opts)
   if opts.all then
+    args[#args + 1] = "--exclude=refs/stash"
     args[#args + 1] = "--all"
+  end
+  if opts.topo_order ~= false then
+    args[#args + 1] = "--topo-order"
   end
   if opts.max_count then
     args[#args + 1] = "--max-count=" .. tostring(opts.max_count)
@@ -871,63 +1057,163 @@ function M.log(root, opts)
     args[#args + 1] = opts.rev
   end
   append_pathspecs(args, opts.pathspecs or {})
+end
+
+function M.log(root, opts)
+  opts = opts or {}
+  local args = { "log" }
+  vim.list_extend(args, log_format_args())
+  append_log_selection(args, opts)
 
   local output, err = git_output(root, args)
   if not output then
     return nil, err
   end
-
-  local commits = {}
-  for _, record in ipairs(split_char(output, "\30")) do
-    record = vim.trim(record)
-    if record ~= "" then
-      local fields = split_char(record, "\31")
-      local parents = fields[3] and vim.split(fields[3], " ", { plain = true, trimempty = true }) or {}
-      commits[#commits + 1] = {
-        hash = fields[1],
-        short_hash = fields[2],
-        parents = parents,
-        author = fields[4],
-        date = fields[5],
-        subject = fields[6],
-      }
-    end
-  end
-  return commits, nil
+  return parse_log(output), nil
 end
 
-function M.commit_metadata(root, rev)
-  local commits, err = M.log(root, { rev = "-1", max_count = 1 })
-  if not commits then
-    return nil, err
+-- " 3 files changed, 12 insertions(+), 4 deletions(-)" -> { files, added, removed }
+local function parse_shortstat(line)
+  local files = tonumber(line:match("(%d+) files? changed"))
+  if not files then
+    return nil
   end
-  if rev and rev ~= "" then
-    local args = { "log" }
-    vim.list_extend(args, log_format_args())
-    args[#args + 1] = "-1"
-    args[#args + 1] = rev
-    local output, output_err = git_output(root, args)
-    if not output then
-      return nil, output_err
+  return {
+    files = files,
+    added = tonumber(line:match("(%d+) insertions?%(%+%)")) or 0,
+    removed = tonumber(line:match("(%d+) deletions?%(%-%)")) or 0,
+  }
+end
+
+-- Size of every commit the log lists, measured the way a commit review
+-- diffs it (first parent, renames found), so the counts match what opens.
+-- callback(stats_by_hash | nil, err). A commit that changes nothing gets
+-- { files = 0, added = 0, removed = 0 }.
+function M.log_stats_async(root, opts, callback)
+  opts = opts or {}
+  local function run(diff_merges)
+    local args = { "log", "--pretty=format:%x1e%H", "--shortstat", "-M" }
+    if diff_merges then
+      args[#args + 1] = "--diff-merges=first-parent"
     end
-    commits = {}
-    for _, record in ipairs(split_char(output, "\30")) do
-      record = vim.trim(record)
-      if record ~= "" then
-        local fields = split_char(record, "\31")
-        local parents = fields[3] and vim.split(fields[3], " ", { plain = true, trimempty = true }) or {}
-        commits[#commits + 1] = {
-          hash = fields[1],
-          short_hash = fields[2],
-          parents = parents,
-          author = fields[4],
-          date = fields[5],
-          subject = fields[6],
+    append_log_selection(args, opts)
+    git_async(root, args, function(ok, err, output)
+      if not ok then
+        if diff_merges then
+          -- Git before 2.31 has no --diff-merges; merges then show no stat.
+          run(false)
+          return
+        end
+        callback(nil, err)
+        return
+      end
+      local stats = {}
+      for _, record in ipairs(split_char(output, "\30")) do
+        local hash, rest = record:match("^%s*(%x+)(.*)$")
+        if hash then
+          stats[hash] = parse_shortstat(rest) or { files = 0, added = 0, removed = 0 }
+        end
+      end
+      callback(stats, nil)
+    end)
+  end
+  run(true)
+end
+
+-- `--numstat -z`: "<added>\t<removed>\t<path>", or for a rename
+-- "<added>\t<removed>\t" followed by the old and new paths as tokens.
+-- Binary files report "-" for both counts.
+local function parse_numstat(tokens)
+  local by_path = {}
+  local i = 1
+  while i <= #tokens do
+    local added, removed, path = tokens[i]:match("^([%d%-]+)\t([%d%-]+)\t(.*)$")
+    if not added then
+      i = i + 1
+    else
+      if path == "" then
+        path = tokens[i + 2]
+        i = i + 3
+      else
+        i = i + 1
+      end
+      if path then
+        by_path[normalize_path(path)] = {
+          added = tonumber(added),
+          removed = tonumber(removed),
+          binary = added == "-",
         }
       end
     end
   end
-  return commits[1], nil
+  return by_path
+end
+
+local DETAILS_FORMAT = table.concat({ "%H", "%an", "%ae", "%ad", "%cn", "%ce", "%cd", "%D", "%P", "%B" }, "%x1f")
+
+-- Everything the log's detail pane shows for one commit: full message,
+-- author and committer, refs, and the files a review of it would open
+-- (diffed against the first parent, like commit_queue, and limited to the
+-- log's pathspecs, as its review is) with line counts.
+-- callback(details | nil, err)
+function M.commit_details_async(root, hash, pathspecs, callback)
+  local show_args = { "show", "-s", "--date=format:%Y-%m-%d %H:%M", "--pretty=format:" .. DETAILS_FORMAT, hash }
+  git_async(root, show_args, function(ok, err, output)
+    if not ok then
+      callback(nil, err)
+      return
+    end
+    local fields = split_char(output, "\31")
+    local details = {
+      hash = fields[1],
+      author = fields[2],
+      author_email = fields[3],
+      author_date = fields[4],
+      committer = fields[5],
+      committer_email = fields[6],
+      committer_date = fields[7],
+      refs = parse_refs(fields[8]),
+      parents = vim.split(fields[9] or "", " ", { plain = true, trimempty = true }),
+      message = vim.split((fields[10] or ""):gsub("%s+$", ""), "\n", { plain = true }),
+    }
+    -- The diff needs the parent, so it runs once the metadata is in.
+    local base = details.parents[1] or empty_tree
+    local diff_args_list = { "diff", "--raw", "--numstat", "-z", "--no-ext-diff", "-M", base, hash }
+    append_pathspecs(diff_args_list, pathspecs)
+    git_async(root, diff_args_list, function(diff_ok, diff_err, diff_output)
+      if not diff_ok then
+        callback(nil, diff_err)
+        return
+      end
+      local counts = parse_numstat(split_nul(diff_output))
+      local files = parse_raw(diff_output)
+      for _, file in ipairs(files) do
+        local count = counts[file.path]
+        if count then
+          file.added, file.removed, file.binary = count.added, count.removed, count.binary
+        end
+      end
+      table.sort(files, function(a, b)
+        return (a.path or "") < (b.path or "")
+      end)
+      details.files = files
+      callback(details, nil)
+    end)
+  end)
+end
+
+function M.commit_metadata(root, rev)
+  local args = { "log" }
+  vim.list_extend(args, log_format_args())
+  args[#args + 1] = "-1"
+  if rev and rev ~= "" then
+    args[#args + 1] = rev
+  end
+  local output, err = git_output(root, args)
+  if not output then
+    return nil, err
+  end
+  return parse_log(output)[1], nil
 end
 
 local function review_queue_opts(opts, review)
@@ -936,6 +1222,29 @@ local function review_queue_opts(opts, review)
   next_opts.read_only = true
   next_opts.include_untracked = false
   next_opts.review = review
+  return next_opts
+end
+
+-- A queue's options with a comparison from fugitive.entry_target applied, or nil
+-- when DiffBandit has no way to show it: staged mode only compares against HEAD.
+function M.with_comparison(root, opts, comparison)
+  if comparison.mode == "staged" then
+    local head = git_output(root, { "rev-parse", "HEAD" })
+    if not head or vim.trim(head) ~= comparison.base then
+      return nil
+    end
+  end
+  local next_opts = vim.tbl_extend("force", {}, opts or {})
+  next_opts.mode = comparison.mode
+  next_opts.base = comparison.mode ~= "staged" and comparison.base or nil
+  next_opts.target = comparison.target
+  next_opts.merge_base = nil
+  next_opts.review = nil
+  next_opts.read_only = comparison.mode == "rev" or nil
+  next_opts.include_untracked = nil
+  if comparison.mode == "rev" then
+    next_opts.include_untracked = false
+  end
   return next_opts
 end
 
@@ -1075,10 +1384,505 @@ function M.checkout_branch(root, branch, opts)
   local args = { "switch" }
   if opts.create == true then
     args[#args + 1] = "-c"
+  elseif opts.remote == true then
+    args[#args + 1] = "--track"
   end
   args[#args + 1] = branch
   local _, err = git_output(root, args)
+  if err and opts.remote == true then
+    -- Local tracking branch may already exist; switch to the stripped local name.
+    local short_name = branch:match("^[^/]+/(.+)$")
+    if short_name and M.is_revision(root, "refs/heads/" .. short_name) then
+      local _, fallback_err = git_output(root, { "switch", short_name })
+      return fallback_err == nil, fallback_err
+    end
+  end
   return err == nil, err
+end
+
+function M.create_branch(root, name, start_point)
+  name = vim.trim(name or "")
+  if name == "" then
+    return false, "branch name is required"
+  end
+  if has_in_progress_operation(root) then
+    return false, "cannot create branch while a Git operation is in progress"
+  end
+  local args = { "switch", "-c", name }
+  if start_point and start_point ~= "" then
+    args[#args + 1] = start_point
+  end
+  local _, err = git_output(root, args)
+  return err == nil, err
+end
+
+function M.delete_branch(root, name, opts)
+  opts = opts or {}
+  name = vim.trim(name or "")
+  if name == "" then
+    return false, "branch name is required"
+  end
+  local current = M.current_branch and M.current_branch(root) or nil
+  if current == name then
+    return false, "cannot delete the currently checked-out branch " .. name
+  end
+  local flag = opts.force and "-D" or "-d"
+  local _, err = git_output(root, { "branch", flag, name })
+  return err == nil, err
+end
+
+function M.merge_branch(root, name)
+  name = vim.trim(name or "")
+  if name == "" then
+    return false, "branch name is required"
+  end
+  local current = M.current_branch and M.current_branch(root) or nil
+  if current == name then
+    return false, "cannot merge " .. name .. " into itself"
+  end
+  local output, err = git_output(root, { "merge", name })
+  if err then
+    local combined = tostring(output or "") .. "\n" .. tostring(err or "")
+    if combined:find("CONFLICT", 1, true) then
+      return true, "merged " .. name .. " with conflicts — open files to resolve in 3-way merge", true
+    end
+    return false, err, false
+  end
+  local first_line = vim.trim(text.split_lines(output or "")[1] or "merged")
+  return true, "merged " .. name .. ": " .. first_line, false
+end
+
+function M.fetch_async(root, callback)
+  git_async(root, { "fetch", "--all", "--prune" }, function(ok, err, output)
+    callback(ok, ok and vim.trim(output or "") or err)
+  end)
+end
+
+function M.pull_async(root, callback)
+  git_async(root, { "pull", "--ff-only" }, function(ok, err, output)
+    callback(ok, ok and vim.trim(output or "") or err)
+  end)
+end
+
+function M.push_async(root, opts, callback)
+  if type(opts) == "function" then
+    callback = opts
+    opts = {}
+  end
+  opts = opts or {}
+  local args = { "push" }
+  if opts.set_upstream and opts.branch then
+    args[#args + 1] = "-u"
+    args[#args + 1] = opts.remote or "origin"
+    args[#args + 1] = opts.branch
+  end
+  git_async(root, args, function(ok, err, output)
+    callback(ok, ok and vim.trim(output or "") or err)
+  end)
+end
+
+local function resolve_trunk_branch(root)
+  local sym = git_output(root, { "symbolic-ref", "--short", "refs/remotes/origin/HEAD" })
+  sym = sym and vim.trim(sym) or ""
+  if sym ~= "" then
+    local short_local = sym:match("^origin/(.+)$")
+    if short_local and M.is_revision(root, short_local) then
+      return short_local
+    end
+    if M.is_revision(root, sym) then
+      return sym
+    end
+  end
+  for _, cand in ipairs({ "main", "master", "origin/main", "origin/master" }) do
+    if M.is_revision(root, cand) then
+      return cand
+    end
+  end
+  local cur = git_output(root, { "rev-parse", "--abbrev-ref", "HEAD" })
+  cur = cur and vim.trim(cur) or ""
+  return cur ~= "" and cur or "HEAD"
+end
+
+function M.branch_details(root, branch)
+  local name = type(branch) == "table" and branch.name or tostring(branch or "")
+  if name == "" then
+    return nil, "branch name is required"
+  end
+  local is_remote = type(branch) == "table" and branch.remote == true or false
+  local upstream = type(branch) == "table" and branch.upstream or nil
+  local default_ref = resolve_trunk_branch(root)
+  local base_ref = default_ref
+  if name == default_ref then
+    if upstream and M.is_revision(root, upstream) then
+      base_ref = upstream
+    end
+  elseif is_remote then
+    local stripped = name:match("^[^/]+/(.+)$")
+    if stripped and stripped ~= name and M.is_revision(root, stripped) then
+      base_ref = stripped
+    end
+  end
+
+  local mb = M.merge_base(root, base_ref, name)
+  local behind_base, ahead_base = 0, 0
+  if name ~= base_ref then
+    local lr = git_output(root, { "rev-list", "--left-right", "--count", base_ref .. "..." .. name })
+    if lr then
+      local b, a = lr:match("(%d+)%s+(%d+)")
+      behind_base = tonumber(b) or 0
+      ahead_base = tonumber(a) or 0
+    end
+  end
+
+  local mb_short, mb_time, mb_subject = nil, nil, ""
+  if mb then
+    local meta = git_output(root, { "show", "-s", "--format=%h%x1f%at%x1f%s", mb })
+    if meta then
+      local parts = split_char(vim.trim(meta), "\31")
+      mb_short = parts[1]
+      mb_time = tonumber(parts[2])
+      mb_subject = parts[3] or ""
+    end
+  end
+
+  local is_merged = name ~= base_ref and mb ~= nil and ahead_base == 0
+
+  -- Mini-DAG of branch + base_ref converging cleanly into their exact merge-base.
+  local log_args = { "log", "--topo-order", "-n14" }
+  vim.list_extend(log_args, log_format_args())
+  log_args[#log_args + 1] = name
+  if name ~= base_ref then
+    log_args[#log_args + 1] = base_ref
+    if mb and M.is_revision(root, mb .. "^1") then
+      log_args[#log_args + 1] = "--not"
+      log_args[#log_args + 1] = mb .. "^@"
+    end
+  end
+  local log_out = git_output(root, log_args)
+  local divergence_commits = log_out and parse_log(log_out) or {}
+
+  local changed_files = {}
+  if mb and name ~= base_ref and ahead_base > 0 then
+    local diff_out = git_output(root, { "diff", "--raw", "--numstat", "-z", "--no-ext-diff", "-M", mb, name })
+    if diff_out then
+      local counts = parse_numstat(split_nul(diff_out))
+      local files = parse_raw(diff_out)
+      for _, file in ipairs(files) do
+        local count = counts[file.path]
+        if count then
+          file.added, file.removed, file.binary = count.added, count.removed, count.binary
+        end
+      end
+      table.sort(files, function(a, b)
+        return (a.path or "") < (b.path or "")
+      end)
+      changed_files = files
+    end
+  end
+
+  return {
+    name = name,
+    current = type(branch) == "table" and branch.current == true or false,
+    remote = is_remote,
+    upstream = upstream,
+    ahead_upstream = type(branch) == "table" and branch.ahead_upstream or 0,
+    behind_upstream = type(branch) == "table" and branch.behind_upstream or 0,
+    base_ref = base_ref,
+    merge_base_hash = mb,
+    merge_base_short = mb_short,
+    merge_base_time = mb_time,
+    merge_base_subject = mb_subject,
+    ahead_base = ahead_base,
+    behind_base = behind_base,
+    is_merged = is_merged,
+    divergence_commits = divergence_commits,
+    changed_files = changed_files,
+  }, nil
+end
+
+function M.branch_details_async(root, branch, callback)
+  vim.schedule(function()
+    local details, err = M.branch_details(root, branch)
+    callback(details, err)
+  end)
+end
+
+local function parse_stash_branch_and_message(raw)
+  local trimmed = vim.trim(raw or "")
+  for _, prefix in ipairs({ "WIP on ", "On " }) do
+    if trimmed:sub(1, #prefix) == prefix then
+      local rest = trimmed:sub(#prefix + 1)
+      local br, msg = rest:match("^(.-):%s*(.*)$")
+      if br then
+        return vim.trim(br), vim.trim(msg or "")
+      end
+    end
+  end
+  return "", trimmed
+end
+
+function M.list_stashes(root)
+  local output, err = git_output(root, { "stash", "list", "--format=%gd%x09%H%x09%h%x09%at%x09%gs" })
+  if not output then
+    return nil, err
+  end
+  local stashes = {}
+  for _, line in ipairs(text.split_lines(output)) do
+    local fields = split_char(line, "\t")
+    if #fields >= 5 then
+      local branch, message = parse_stash_branch_and_message(fields[5])
+      stashes[#stashes + 1] = {
+        reference = fields[1],
+        hash = fields[2],
+        short_hash = fields[3],
+        time = tonumber(fields[4]),
+        branch = branch,
+        message = message,
+      }
+    end
+  end
+  return stashes, nil
+end
+
+function M.stash_details(root, stash)
+  local ref = type(stash) == "table" and stash.reference or tostring(stash or "")
+  if ref == "" then
+    return nil, "stash reference is required"
+  end
+  local meta, err = git_output(root, { "show", "-s", "--date=format:%Y-%m-%d %H:%M", "--format=%H%x1f%h%x1f%an%x1f%ad%x1f%gs", ref })
+  if not meta then
+    return nil, err
+  end
+  local parts = split_char(vim.trim(meta), "\31")
+  local branch, message = parse_stash_branch_and_message(parts[5] or (type(stash) == "table" and stash.message or ""))
+  if type(stash) == "table" then
+    if branch == "" and stash.branch then
+      branch = stash.branch
+    end
+    if stash.message and stash.message ~= "" then
+      message = stash.message
+    end
+  end
+
+  local parent_ref = ref .. "^1"
+  local parent_short, parent_subject = "", ""
+  local pmeta = git_output(root, { "show", "-s", "--format=%h%x1f%s", parent_ref })
+  if pmeta then
+    local pp = split_char(vim.trim(pmeta), "\31")
+    parent_short = pp[1] or ""
+    parent_subject = pp[2] or ""
+  end
+
+  local files = {}
+  local diff_out = git_output(root, { "diff", "--raw", "--numstat", "-z", "--no-ext-diff", "-M", parent_ref, ref })
+  if diff_out then
+    local counts = parse_numstat(split_nul(diff_out))
+    files = parse_raw(diff_out)
+    for _, file in ipairs(files) do
+      local count = counts[file.path]
+      if count then
+        file.added, file.removed, file.binary = count.added, count.removed, count.binary
+      end
+    end
+  end
+
+  -- Also include untracked files saved in `stash@{N}^3` when created with `-u`.
+  local untracked_ref = ref .. "^3"
+  if M.is_revision(root, untracked_ref) then
+    local u_out = git_output(root, { "ls-tree", "-r", "--name-only", untracked_ref })
+    if u_out then
+      for _, upath in ipairs(text.split_lines(u_out)) do
+        local norm = normalize_path(upath)
+        if norm then
+          local blob = read_blob(root, untracked_ref .. ":" .. norm)
+          local is_bin = blob and blob:find("\0", 1, true) ~= nil or false
+          local line_count = 0
+          if blob and not is_bin and blob ~= "" then
+            line_count = #text.split_lines(blob)
+          end
+          files[#files + 1] = {
+            path = norm,
+            status = "?",
+            untracked = true,
+            stash_untracked_rev = untracked_ref,
+            added = not is_bin and line_count or nil,
+            removed = not is_bin and 0 or nil,
+            binary = is_bin,
+          }
+        end
+      end
+    end
+  end
+
+  table.sort(files, function(a, b)
+    return (a.path or "") < (b.path or "")
+  end)
+
+  return {
+    reference = ref,
+    hash = parts[1] or (type(stash) == "table" and stash.hash or ""),
+    short_hash = parts[2] or (type(stash) == "table" and stash.short_hash or ""),
+    author = parts[3] or "",
+    date = parts[4] or "",
+    branch = branch,
+    message = message,
+    parent_short = parent_short,
+    parent_subject = parent_subject,
+    files = files,
+  }, nil
+end
+
+function M.stash_details_async(root, stash, callback)
+  vim.schedule(function()
+    local details, err = M.stash_details(root, stash)
+    callback(details, err)
+  end)
+end
+
+function M.stash_queue(root, stash, opts, config)
+  local ref = type(stash) == "table" and stash.reference or tostring(stash or "")
+  if ref == "" then
+    return nil, "stash reference is required"
+  end
+  opts = opts or {}
+  local details, err = M.stash_details(root, stash)
+  if not details then
+    return nil, err
+  end
+  if #(details.files or {}) == 0 then
+    return nil, "stash " .. ref .. " has no changed files"
+  end
+  local base = ref .. "^1"
+  local queue_opts = review_queue_opts(vim.tbl_extend("force", opts, {
+    root = root,
+    base = base,
+    target = ref,
+  }), {
+    kind = "stash",
+    title = ref .. " " .. (details.message or ""),
+    subtitle = (details.branch ~= "" and ("On " .. details.branch .. " · ") or "")
+      .. "base " .. (details.parent_short or base),
+    stash = details,
+    base = base,
+    target = ref,
+  })
+  local queue, qerr = M.queue(queue_opts, config)
+  if not queue and qerr == "no git changes" then
+    -- Stash contains ONLY untracked files (`stash@{N}^3`). Build a queue from them.
+    local entries = {}
+    for _, file in ipairs(details.files) do
+      entries[#entries + 1] = {
+        path = file.path,
+        status = "A",
+        untracked = true,
+        stash_untracked_rev = file.stash_untracked_rev,
+        actions_enabled = false,
+      }
+    end
+    queue = {
+      kind = "git",
+      vcs = "git",
+      root = root,
+      opts = queue_opts,
+      entries = entries,
+      index = 1,
+      source_cache = {},
+    }
+    function queue.load(index)
+      if queue.source_cache[index] then
+        return queue.source_cache[index], nil
+      end
+      local loaded, load_err = M.sources_for_entry(queue, index)
+      if loaded then
+        queue.source_cache[index] = loaded
+      end
+      return loaded, load_err
+    end
+    return queue, nil
+  end
+  if not queue then
+    return nil, qerr
+  end
+  -- Append any `-u` untracked files from `stash@{N}^3` not already in the tracked diff.
+  local existing = {}
+  for _, entry in ipairs(queue.entries) do
+    existing[entry.path] = true
+  end
+  for _, file in ipairs(details.files) do
+    if file.stash_untracked_rev and not existing[file.path] then
+      queue.entries[#queue.entries + 1] = {
+        path = file.path,
+        status = "A",
+        untracked = true,
+        stash_untracked_rev = file.stash_untracked_rev,
+        actions_enabled = false,
+      }
+    end
+  end
+  return queue, nil
+end
+
+function M.stash_push(root, opts)
+  opts = opts or {}
+  local args = { "stash", "push" }
+  if opts.include_untracked ~= false then
+    args[#args + 1] = "-u"
+  end
+  local message = vim.trim(opts.message or "")
+  if message ~= "" then
+    args[#args + 1] = "-m"
+    args[#args + 1] = message
+  end
+  local output, err = git_output(root, args)
+  if err then
+    return false, err
+  end
+  local line = vim.trim(text.split_lines(output or "")[1] or "Saved stash")
+  if line:find("No local changes to save", 1, true) then
+    return false, line
+  end
+  return true, line
+end
+
+function M.stash_apply(root, ref)
+  ref = vim.trim(ref or "")
+  if ref == "" then
+    return false, "stash reference is required"
+  end
+  local output, err = git_output(root, { "stash", "apply", ref })
+  if err then
+    local combined = tostring(output or "") .. "\n" .. tostring(err or "")
+    if combined:find("CONFLICT", 1, true) then
+      return true, "applied " .. ref .. " with conflicts", true
+    end
+    return false, err, false
+  end
+  return true, "applied " .. ref, false
+end
+
+function M.stash_pop(root, ref)
+  ref = vim.trim(ref or "")
+  if ref == "" then
+    return false, "stash reference is required"
+  end
+  local output, err = git_output(root, { "stash", "pop", ref })
+  if err then
+    local combined = tostring(output or "") .. "\n" .. tostring(err or "")
+    if combined:find("CONFLICT", 1, true) then
+      return true, "popped " .. ref .. " with conflicts (stash kept)", true
+    end
+    return false, err, false
+  end
+  return true, "popped " .. ref, false
+end
+
+function M.stash_drop(root, ref)
+  ref = vim.trim(ref or "")
+  if ref == "" then
+    return false, "stash reference is required"
+  end
+  local _, err = git_output(root, { "stash", "drop", ref })
+  return err == nil, err or ("dropped " .. ref)
 end
 
 -- HEAD and index blob specs for a file whose stage markers compare them
@@ -1330,6 +2134,649 @@ function M.unmerged_entries(root, pathspecs)
   return list_unmerged(root, pathspecs or {})
 end
 
+-- Rich state of any active Git sequencer / merge operation for guided recovery
+-- banners (rebase, cherry-pick, revert, merge), or nil when clean.
+function M.in_progress_operation(root)
+  if not has_in_progress_operation(root) then
+    return nil
+  end
+  local conflicts = #(M.unmerged_entries(root) or {})
+  local function commit_subject(rev)
+    if not rev or rev == "" then
+      return nil
+    end
+    local out = git_output(root, { "show", "-s", "--format=%s", rev })
+    out = out and vim.trim(out) or ""
+    return out ~= "" and out or nil
+  end
+
+  local rebase_merge = read_git_path(root, "rebase-merge/head-name") ~= nil
+  local rebase_apply = read_git_path(root, "rebase-apply/head-name") ~= nil
+  local rebase_head = first_line(read_git_path(root, "REBASE_HEAD"))
+  if rebase_merge or rebase_apply or rebase_head then
+    local dir = rebase_merge and "rebase-merge" or "rebase-apply"
+    local step = tonumber(first_line(read_git_path(root, dir .. (rebase_merge and "/msgnum" or "/next"))))
+    local total = tonumber(first_line(read_git_path(root, dir .. (rebase_merge and "/end" or "/last"))))
+    local head_name = first_line(read_git_path(root, dir .. "/head-name"))
+    local onto = first_line(read_git_path(root, dir .. "/onto"))
+    local stopped = first_line(read_git_path(root, dir .. "/stopped-sha")) or rebase_head
+    return {
+      kind = "rebase",
+      label = "REBASE",
+      branch = head_name and head_name:gsub("^refs/heads/", "") or nil,
+      onto = onto and short_commit(root, onto) or nil,
+      step = step,
+      total = total,
+      stopped_sha = stopped and short_commit(root, stopped) or nil,
+      stopped_subject = stopped and commit_subject(stopped) or nil,
+      conflicts = conflicts,
+      can_skip = true,
+    }
+  end
+
+  local cherry_head = first_line(read_git_path(root, "CHERRY_PICK_HEAD"))
+  if cherry_head then
+    return {
+      kind = "cherry-pick",
+      label = "CHERRY-PICK",
+      stopped_sha = short_commit(root, cherry_head),
+      stopped_subject = commit_subject(cherry_head),
+      conflicts = conflicts,
+      can_skip = true,
+    }
+  end
+
+  local revert_head = first_line(read_git_path(root, "REVERT_HEAD"))
+  if revert_head then
+    return {
+      kind = "revert",
+      label = "REVERT",
+      stopped_sha = short_commit(root, revert_head),
+      stopped_subject = commit_subject(revert_head),
+      conflicts = conflicts,
+      can_skip = true,
+    }
+  end
+
+  local merge_head = first_line(read_git_path(root, "MERGE_HEAD"))
+  if merge_head then
+    return {
+      kind = "merge",
+      label = "MERGE",
+      stopped_sha = short_commit(root, merge_head),
+      stopped_subject = commit_subject(merge_head),
+      conflicts = conflicts,
+      can_skip = false,
+    }
+  end
+
+  return nil
+end
+
+local function run_git_env(root, args, env)
+  return process.run(git_cmd(root, args), { env = env })
+end
+
+local function is_conflict_result(root, output, err)
+  if has_in_progress_operation(root) and #(M.unmerged_entries(root) or {}) > 0 then
+    return true
+  end
+  local combined = tostring(output or "") .. "\n" .. tostring(err or "")
+  return combined:find("CONFLICT", 1, true) ~= nil
+    or combined:find("could not apply", 1, true) ~= nil
+    or combined:find("Resolve all conflicts manually", 1, true) ~= nil
+end
+
+function M.operation_continue(root)
+  local op = M.in_progress_operation(root)
+  if not op then
+    return false, "no Git operation in progress", false
+  end
+  if op.conflicts > 0 then
+    return false, string.format("%d unresolved conflict%s remaining — resolve and stage first",
+      op.conflicts, op.conflicts == 1 and "" or "s"), true
+  end
+  local subcmd = op.kind == "cherry-pick" and "cherry-pick" or op.kind
+  local env = { GIT_EDITOR = "true" }
+  local output, err = run_git_env(root, { subcmd, "--continue" }, env)
+  if err then
+    if is_conflict_result(root, output, err) then
+      return true, op.label .. " paused on next conflict — resolve and press gc to continue", true
+    end
+    return false, err, false
+  end
+  return true, op.label .. " continued cleanly", false
+end
+
+function M.operation_skip(root)
+  local op = M.in_progress_operation(root)
+  if not op then
+    return false, "no Git operation in progress", false
+  end
+  if not op.can_skip then
+    return false, op.label .. " does not support --skip (use Abort or resolve conflicts)", false
+  end
+  local subcmd = op.kind == "cherry-pick" and "cherry-pick" or op.kind
+  local output, err = run_git_env(root, { subcmd, "--skip" }, { GIT_EDITOR = "true" })
+  if err then
+    if is_conflict_result(root, output, err) then
+      return true, op.label .. " skipped commit and paused on next conflict", true
+    end
+    return false, err, false
+  end
+  return true, "skipped current commit in " .. op.kind, false
+end
+
+function M.operation_abort(root)
+  local op = M.in_progress_operation(root)
+  if not op then
+    return false, "no Git operation in progress"
+  end
+  local subcmd = op.kind == "cherry-pick" and "cherry-pick" or op.kind
+  local _, err = git_output(root, { subcmd, "--abort" })
+  if err then
+    return false, err
+  end
+  return true, "aborted " .. op.kind .. " (restored previous state)"
+end
+
+function M.is_ancestor(root, rev, descendant)
+  if not rev or rev == "" then
+    return false
+  end
+  return git_exit_code(root, { "merge-base", "--is-ancestor", rev, descendant or "HEAD" }) == 0
+end
+
+function M.cherry_pick(root, rev, opts)
+  opts = opts or {}
+  if not rev or rev == "" then
+    return false, "commit revision is required", false
+  end
+  if has_in_progress_operation(root) then
+    return false, "cannot cherry-pick while another Git operation is in progress", false
+  end
+  local args = { "cherry-pick" }
+  if opts.no_commit then
+    args[#args + 1] = "--no-commit"
+  end
+  args[#args + 1] = rev
+  local output, err = run_git_env(root, args, { GIT_EDITOR = "true" })
+  if err then
+    if is_conflict_result(root, output, err) then
+      local short = short_commit(root, rev) or rev
+      return true, "cherry-pick of " .. short .. " hit conflicts — resolve in 3-way merge, then press gc to continue", true
+    end
+    return false, err, false
+  end
+  local short = short_commit(root, rev) or rev
+  if opts.no_commit then
+    return true, "cherry-picked " .. short .. " into working tree (not committed)", false
+  end
+  return true, "cherry-picked " .. short, false
+end
+
+function M.revert_commit(root, rev, opts)
+  opts = opts or {}
+  if not rev or rev == "" then
+    return false, "commit revision is required", false
+  end
+  if has_in_progress_operation(root) then
+    return false, "cannot revert while another Git operation is in progress", false
+  end
+  local meta = M.commit_metadata(root, rev)
+  local args = { "revert", "--no-edit" }
+  if opts.no_commit then
+    args = { "revert", "--no-commit" }
+  end
+  if meta and meta.parents and #meta.parents > 1 then
+    args[#args + 1] = "-m"
+    args[#args + 1] = tostring(opts.mainline or 1)
+  end
+  args[#args + 1] = rev
+  local output, err = run_git_env(root, args, { GIT_EDITOR = "true" })
+  if err then
+    if is_conflict_result(root, output, err) then
+      local short = short_commit(root, rev) or rev
+      return true, "revert of " .. short .. " hit conflicts — resolve in 3-way merge, then press gc to continue", true
+    end
+    return false, err, false
+  end
+  local short = short_commit(root, rev) or rev
+  if opts.no_commit then
+    return true, "reverted " .. short .. " into working tree (not committed)", false
+  end
+  return true, "reverted " .. short, false
+end
+
+function M.reset_branch(root, rev, mode)
+  if not rev or rev == "" then
+    return false, "target commit is required"
+  end
+  if mode ~= "soft" and mode ~= "mixed" and mode ~= "hard" then
+    return false, "reset mode must be soft, mixed, or hard"
+  end
+  if has_in_progress_operation(root) then
+    return false, "cannot reset while a Git operation is in progress"
+  end
+  local _, err = git_output(root, { "reset", "--" .. mode, rev })
+  if err then
+    return false, err
+  end
+  local short = short_commit(root, rev) or rev
+  return true, string.format("reset (%s) to %s", mode, short)
+end
+
+-- List commits to rebase in oldest -> newest execution order (`base..HEAD`,
+-- or all commits from root when `base == "--root"`).
+function M.rebase_commits(root, base_rev)
+  local fmt = "%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%B%x1e"
+  local args = { "log", "--reverse", "--topo-order", "--pretty=format:" .. fmt }
+  if base_rev == "--root" then
+    args[#args + 1] = "HEAD"
+  else
+    args[#args + 1] = tostring(base_rev) .. "..HEAD"
+  end
+  local output, err = git_output(root, args)
+  if not output then
+    return nil, err
+  end
+  local commits = {}
+  for _, record in ipairs(split_char(output, "\30")) do
+    record = record:gsub("^[\r\n]+", ""):gsub("[\r\n]+$", "")
+    if record ~= "" then
+      local fields = split_char(record, "\31")
+      local parents = fields[3] and vim.split(fields[3], " ", { plain = true, trimempty = true }) or {}
+      commits[#commits + 1] = {
+        hash = fields[1],
+        short_hash = fields[2],
+        parents = parents,
+        is_merge = #parents > 1,
+        author = fields[4] or "",
+        time = tonumber(fields[5]),
+        subject = fields[6] or "",
+        message = (fields[7] or ""):gsub("%s+$", ""),
+      }
+    end
+  end
+  return commits, nil
+end
+
+function M.rebase_onto(root, onto_ref, opts)
+  opts = opts or {}
+  onto_ref = vim.trim(onto_ref or "")
+  if onto_ref == "" then
+    return false, "target branch/ref is required", false
+  end
+  if has_in_progress_operation(root) then
+    return false, "cannot rebase while another Git operation is in progress", false
+  end
+  local args = { "rebase" }
+  if opts.autostash then
+    args[#args + 1] = "--autostash"
+  end
+  args[#args + 1] = onto_ref
+  local output, err = run_git_env(root, args, { GIT_EDITOR = "true" })
+  if err then
+    if is_conflict_result(root, output, err) then
+      return true, "rebase onto " .. onto_ref .. " hit conflicts — resolve in 3-way merge, then press gc to continue", true
+    end
+    return false, err, false
+  end
+  return true, "rebased onto " .. onto_ref, false
+end
+
+local function write_temp_file(path, content, mode)
+  local fd, err = io.open(path, "wb")
+  if not fd then
+    return false, err
+  end
+  fd:write(content)
+  fd:close()
+  if mode then
+    pcall((vim.uv or vim.loop).fs_chmod, path, mode)
+  end
+  return true, nil
+end
+
+local function sh_single_quote(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+-- Execute a Visual Interactive Rebase plan non-interactively (zero blocking
+-- terminal editor!).
+--
+-- `plan` is a list of items in oldest -> newest execution order:
+--   { hash, short_hash, subject, message, action = "pick"|"reword"|"squash"|"fixup"|"drop", new_message? }
+--
+-- Returns: ok (bool), message (string), conflicted (bool)
+function M.execute_interactive_rebase(root, base_rev, plan, opts)
+  opts = opts or {}
+  if has_in_progress_operation(root) then
+    return false, "cannot rebase while another Git operation is in progress", false
+  end
+  if not plan or #plan == 0 then
+    return false, "rebase plan is empty", false
+  end
+
+  -- Validate plan: first non-dropped commit cannot be squash or fixup.
+  local active_seen = 0
+  for _, item in ipairs(plan) do
+    local act = item.action or "pick"
+    if act ~= "drop" then
+      active_seen = active_seen + 1
+      if active_seen == 1 and (act == "squash" or act == "fixup") then
+        return false, "the first non-dropped commit cannot be squashed or fixup'd", false
+      end
+    end
+  end
+
+  local tmp_dir = vim.fn.tempname() .. "_diffbandit_rebase"
+  vim.fn.mkdir(tmp_dir, "p")
+
+  local function cleanup()
+    pcall(vim.fn.delete, tmp_dir, "rf")
+  end
+
+  -- Build git-rebase-todo lines and pre-queued GIT_EDITOR messages in the
+  -- exact order git will invoke GIT_EDITOR:
+  --   1) Each `reword` invokes GIT_EDITOR immediately after applying that commit.
+  --   2) Each contiguous group containing >=1 `squash` invokes GIT_EDITOR once
+  --      at the end of the group.
+  local todo_lines = {}
+  local editor_queue = {} -- list of message strings (or false = keep git's default combined message)
+
+  local i = 1
+  while i <= #plan do
+    local item = plan[i]
+    local act = item.action or "pick"
+    if act == "drop" then
+      todo_lines[#todo_lines + 1] = string.format("drop %s %s", item.hash, item.subject or "")
+      i = i + 1
+    else
+      todo_lines[#todo_lines + 1] = string.format("%s %s %s", act, item.hash, item.subject or "")
+      if act == "reword" then
+        editor_queue[#editor_queue + 1] = (item.new_message and vim.trim(item.new_message) ~= "")
+          and item.new_message
+          or (item.message or item.subject or "")
+      end
+      -- Collect any following squash/fixup entries belonging to this group.
+      local group_has_squash = false
+      local group_msgs = { (item.new_message and vim.trim(item.new_message) ~= "") and item.new_message or (item.message or item.subject or "") }
+      local custom_squash_msg = nil
+      local j = i + 1
+      while j <= #plan do
+        local nxt = plan[j]
+        local nact = nxt.action or "pick"
+        if nact == "drop" then
+          todo_lines[#todo_lines + 1] = string.format("drop %s %s", nxt.hash, nxt.subject or "")
+          j = j + 1
+        elseif nact == "squash" or nact == "fixup" then
+          todo_lines[#todo_lines + 1] = string.format("%s %s %s", nact, nxt.hash, nxt.subject or "")
+          if nact == "squash" then
+            group_has_squash = true
+            if nxt.new_message and vim.trim(nxt.new_message) ~= "" then
+              custom_squash_msg = nxt.new_message
+            else
+              group_msgs[#group_msgs + 1] = nxt.message or nxt.subject or ""
+            end
+          end
+          j = j + 1
+        else
+          break
+        end
+      end
+      if group_has_squash then
+        editor_queue[#editor_queue + 1] = custom_squash_msg or table.concat(group_msgs, "\n\n")
+      end
+      i = j
+    end
+  end
+
+  local todo_path = tmp_dir .. "/todo"
+  local ok_todo, err_todo = write_temp_file(todo_path, table.concat(todo_lines, "\n") .. "\n")
+  if not ok_todo then
+    cleanup()
+    return false, "failed to write rebase plan: " .. tostring(err_todo), false
+  end
+
+  local seq_script = tmp_dir .. "/seq_editor.sh"
+  local seq_body = "#!/bin/sh\ncp " .. sh_single_quote(todo_path) .. ' "$1"\n'
+  local ok_seq, err_seq = write_temp_file(seq_script, seq_body, tonumber("755", 8))
+  if not ok_seq then
+    cleanup()
+    return false, "failed to write sequence editor: " .. tostring(err_seq), false
+  end
+
+  for idx, msg in ipairs(editor_queue) do
+    local msg_text = msg
+    if msg_text:sub(-1) ~= "\n" then
+      msg_text = msg_text .. "\n"
+    end
+    write_temp_file(tmp_dir .. "/msg_" .. tostring(idx), msg_text)
+  end
+  write_temp_file(tmp_dir .. "/counter", "0\n")
+
+  local ed_script = tmp_dir .. "/msg_editor.sh"
+  local ed_body = table.concat({
+    "#!/bin/sh",
+    "DIR=" .. sh_single_quote(tmp_dir),
+    'N=$(cat "$DIR/counter")',
+    'N=$((N + 1))',
+    'printf "%s\\n" "$N" > "$DIR/counter"',
+    'if [ -f "$DIR/msg_$N" ]; then',
+    '  cp "$DIR/msg_$N" "$1"',
+    "fi",
+    "exit 0",
+    "",
+  }, "\n")
+  local ok_ed, err_ed = write_temp_file(ed_script, ed_body, tonumber("755", 8))
+  if not ok_ed then
+    cleanup()
+    return false, "failed to write commit editor: " .. tostring(err_ed), false
+  end
+
+  local args = { "rebase", "-i" }
+  if opts.autostash then
+    args[#args + 1] = "--autostash"
+  end
+  if base_rev == "--root" then
+    args[#args + 1] = "--root"
+  else
+    args[#args + 1] = tostring(base_rev)
+  end
+
+  local output, err = run_git_env(root, args, {
+    GIT_SEQUENCE_EDITOR = seq_script,
+    GIT_EDITOR = ed_script,
+  })
+  cleanup()
+
+  if err then
+    if is_conflict_result(root, output, err) then
+      return true, "interactive rebase hit conflicts — resolve in 3-way merge, then press gc to continue", true
+    end
+    return false, err, false
+  end
+  return true, "interactive rebase complete", false
+end
+
+-- ---------------------------------------------------------------------------
+-- Git Reflog / Time Machine
+
+local function classify_reflog_action(action_text)
+  local lower = vim.trim(action_text or ""):lower()
+  if lower:match("^rebase") then
+    return "rebase", "[REBASE  ]"
+  elseif lower:match("^reset") then
+    return "reset", "[RESET   ]"
+  elseif lower:match("^commit %(amend%)") then
+    return "amend", "[AMEND   ]"
+  elseif lower:match("^commit") then
+    return "commit", "[COMMIT  ]"
+  elseif lower:match("^checkout") or lower:match("^switch") then
+    return "checkout", "[CHECKOUT]"
+  elseif lower:match("^merge") then
+    return "merge", "[MERGE   ]"
+  elseif lower:match("^cherry%-pick") then
+    return "pick", "[PICK    ]"
+  elseif lower:match("^revert") then
+    return "revert", "[REVERT  ]"
+  elseif lower:match("^pull") then
+    return "pull", "[PULL    ]"
+  end
+  return "other", "[EVENT   ]"
+end
+
+local function compact_unix_age(ts)
+  local num = tonumber(ts)
+  if not num then
+    return ""
+  end
+  local diff = math.max(0, os.time() - num)
+  if diff < 60 then
+    return diff < 5 and "now" or (tostring(diff) .. "s")
+  elseif diff < 3600 then
+    return tostring(math.floor(diff / 60)) .. "m"
+  elseif diff < 86400 then
+    return tostring(math.floor(diff / 3600)) .. "h"
+  elseif diff < 86400 * 30 then
+    return tostring(math.floor(diff / 86400)) .. "d"
+  elseif diff < 86400 * 365 then
+    return tostring(math.floor(diff / (86400 * 30))) .. "mo"
+  end
+  return tostring(math.floor(diff / (86400 * 365))) .. "y"
+end
+
+function M.create_branch_at(root, name, rev)
+  name = vim.trim(name or "")
+  if name == "" then
+    return false, "branch name cannot be empty"
+  end
+  local _, err = git_output(root, { "branch", name, rev })
+  if err then
+    return false, err
+  end
+  local short = M.short_commit and M.short_commit(root, rev) or tostring(rev):sub(1, 8)
+  return true, string.format("Created rescue branch %s at %s", name, short)
+end
+
+function M.list_reflog(root, limit)
+  local lim = "-n" .. tostring(limit or 250)
+  local out, err = git_output(root, {
+    "reflog", "show", lim,
+    "--format=%gd%x1f%H%x1f%h%x1f%gs%x1f%ct%x1f%an%x1f%ai%x1f%s%x1e",
+  })
+  if not out then
+    return nil, err
+  end
+  local entries = {}
+  local idx = 0
+  for _, rec in ipairs(split_char(out, "\30")) do
+    rec = rec:gsub("^\n+", "")
+    if rec ~= "" then
+      local f = split_char(rec, "\31")
+      if #f >= 8 then
+        idx = idx + 1
+        local action_text = vim.trim(f[4] or "")
+        local kind, pill = classify_reflog_action(action_text)
+        entries[#entries + 1] = {
+          selector = vim.trim(f[1] or ""),
+          hash = vim.trim(f[2] or ""),
+          short_hash = vim.trim(f[3] or ""),
+          action_kind = kind,
+          action_pill = pill,
+          action_text = action_text,
+          age = compact_unix_age(f[5]),
+          author = vim.trim(f[6] or ""),
+          date = vim.trim(f[7] or ""),
+          subject = vim.trim(f[8] or ""),
+          is_current = idx == 1,
+        }
+      end
+    end
+  end
+  return entries, nil
+end
+
+local function diff_range_file_stats(root, left, right)
+  local ns_out = git_output(root, { "diff", "--name-status", "-M", left, right }) or ""
+  local num_out = git_output(root, { "diff", "--numstat", "-M", left, right }) or ""
+  local counts = {}
+  for _, line in ipairs(vim.split(num_out, "\n", { plain = true, trimempty = true })) do
+    local add, del, path = line:match("^([^\t]+)\t([^\t]+)\t(.+)$")
+    if path then
+      local bin = add == "-" or del == "-"
+      counts[path] = { added = tonumber(add) or 0, removed = tonumber(del) or 0, binary = bin }
+    end
+  end
+  local files = {}
+  for _, line in ipairs(vim.split(ns_out, "\n", { plain = true, trimempty = true })) do
+    local cols = vim.split(line, "\t", { plain = true })
+    if #cols >= 2 then
+      local status = cols[1]:sub(1, 1)
+      local path = (#cols >= 3 and cols[3]) or cols[2]
+      local old_path = (#cols >= 3) and cols[2] or nil
+      local c = counts[path] or { added = 0, removed = 0, binary = false }
+      files[#files + 1] = {
+        status = status,
+        path = path,
+        old_path = old_path,
+        added = c.added,
+        removed = c.removed,
+        binary = c.binary,
+      }
+    end
+  end
+  return files
+end
+
+function M.reflog_details(root, entry)
+  if not entry or not entry.hash then
+    return nil, "reflog entry is required"
+  end
+  local head_out = git_output(root, { "rev-parse", "HEAD" }) or ""
+  local head_hash = vim.trim(head_out)
+  local same = head_hash ~= "" and head_hash == entry.hash
+  local delta = same and {} or diff_range_file_stats(root, "HEAD", entry.hash)
+  local commit_files = {}
+  local cns = git_output(root, { "diff-tree", "--no-commit-id", "--name-status", "-r", "-M", "--root", entry.hash }) or ""
+  local cnum = git_output(root, { "diff-tree", "--no-commit-id", "--numstat", "-r", "-M", "--root", entry.hash }) or ""
+  local ccounts = {}
+  for _, line in ipairs(vim.split(cnum, "\n", { plain = true, trimempty = true })) do
+    local add, del, path = line:match("^([^\t]+)\t([^\t]+)\t(.+)$")
+    if path then
+      ccounts[path] = { added = tonumber(add) or 0, removed = tonumber(del) or 0, binary = (add == "-" or del == "-") }
+    end
+  end
+  for _, line in ipairs(vim.split(cns, "\n", { plain = true, trimempty = true })) do
+    local cols = vim.split(line, "\t", { plain = true })
+    if #cols >= 2 then
+      local status = cols[1]:sub(1, 1)
+      local path = (#cols >= 3 and cols[3]) or cols[2]
+      local c = ccounts[path] or { added = 0, removed = 0, binary = false }
+      commit_files[#commit_files + 1] = {
+        status = status,
+        path = path,
+        added = c.added,
+        removed = c.removed,
+        binary = c.binary,
+      }
+    end
+  end
+  return {
+    selector = entry.selector,
+    hash = entry.hash,
+    short_hash = entry.short_hash,
+    action_text = entry.action_text,
+    author = entry.author,
+    date = entry.date,
+    subject = entry.subject,
+    is_same_as_head = same,
+    delta_vs_head = delta,
+    commit_files = commit_files,
+  }, nil
+end
+
 function M.read_worktree(root, path, use_buffer)
   return read_worktree(root, path, use_buffer)
 end
@@ -1340,10 +2787,6 @@ end
 
 function M.abs_path(root, path)
   return abs_path(root, path)
-end
-
-function M.relpath(root, path)
-  return relpath(root, path)
 end
 
 function M.git_output(root, args)
@@ -1714,6 +3157,21 @@ local function write_temp_lines(lines)
   return tmp, nil
 end
 
+-- Write `value` byte for byte: writefile() of split lines would add a final
+-- newline the text may not have.
+local function write_raw(path, value)
+  local file, open_err = io.open(path, "wb")
+  if not file then
+    return false, tostring(open_err)
+  end
+  local ok, write_err = file:write(value)
+  file:close()
+  if not ok then
+    return false, tostring(write_err)
+  end
+  return true, nil
+end
+
 function M.commit(root, message, opts)
   opts = opts or {}
   message = message or ""
@@ -1772,8 +3230,10 @@ function M.write_index(root, path, value)
     return err == nil, err
   end
 
-  local tmp, write_err = write_temp_lines(text.split_lines(value))
-  if not tmp then
+  local tmp = vim.fn.tempname()
+  local written, write_err = write_raw(tmp, value)
+  if not written then
+    pcall(os.remove, tmp)
     return false, write_err
   end
 
@@ -1805,8 +3265,17 @@ function M.write_worktree(root, path, value, use_buffer)
           return false, tostring(mod_err)
         end
       end
-      local lines = value == nil and {} or text.split_lines(value)
+      local lines, format = text.decode(value or "")
       local ok, err = pcall(vim.api.nvim_buf_set_lines, bufnr, 0, -1, false, lines)
+      if ok and value ~= nil then
+        -- Keep the buffer's own writes in the format just stored.
+        pcall(vim.api.nvim_set_option_value, "endofline", format.eol, { buf = bufnr })
+        pcall(vim.api.nvim_set_option_value, "bomb", format.bom, { buf = bufnr })
+        if format.line_ending then
+          pcall(vim.api.nvim_set_option_value, "fileformat",
+            format.line_ending == "crlf" and "dos" or "unix", { buf = bufnr })
+        end
+      end
       if not was_modifiable then
         pcall(vim.api.nvim_set_option_value, "modifiable", false, { buf = bufnr })
       end
@@ -1822,9 +3291,9 @@ function M.write_worktree(root, path, value, use_buffer)
         end
       else
         vim.fn.mkdir(vim.fn.fnamemodify(full_path, ":h"), "p")
-        local write_ok, write_err = pcall(vim.fn.writefile, lines, full_path)
+        local write_ok, write_err = write_raw(full_path, value)
         if not write_ok then
-          return false, tostring(write_err)
+          return false, write_err
         end
       end
       pcall(vim.api.nvim_set_option_value, "modified", false, { buf = bufnr })
@@ -1843,17 +3312,27 @@ function M.write_worktree(root, path, value, use_buffer)
   end
 
   vim.fn.mkdir(vim.fn.fnamemodify(full_path, ":h"), "p")
-  local ok, err = pcall(vim.fn.writefile, text.split_lines(value), full_path)
-  if not ok then
-    return false, tostring(err)
-  end
-  return true, nil
+  return write_raw(full_path, value)
 end
 
 M._private = {
   parse_raw = parse_raw,
   discover_root = discover_root,
   split_char = split_char,
+}
+
+-- Worktree/buffer readers the jj backend reuses (the working copy is plain
+-- files in both systems).
+M._shared = {
+  abs_path = abs_path,
+  normalize_path = normalize_path,
+  read_worktree = read_worktree,
+  read_worktree_raw = read_worktree_raw,
+  read_worktree_symlink = read_worktree_symlink,
+  find_loaded_buffer = find_loaded_buffer,
+  has_modified_loaded_buffer = has_modified_loaded_buffer,
+  entry_uses_modified_buffer = entry_uses_modified_buffer,
+  worktree_mode = worktree_mode,
 }
 
 return M

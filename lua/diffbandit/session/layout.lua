@@ -89,17 +89,30 @@ end
 -- Name the non-editable source panes after their sources. Editable right
 -- panes are the real file buffer and keep their own name.
 function M.name_source_buffers(session)
-  if session.left then
+  if session.left and (not session.left.editable or session.left.editable.deferred) then
     set_scratch_name(session.left_buf, source_buffer_name(session.left, "left"))
   end
-  if session.right and not session.right.editable then
+  if session.right and (not session.right.editable or session.right.editable.deferred) then
     set_scratch_name(session.right_buf, source_buffer_name(session.right, "right"))
   end
 end
 
 local function create_buffers(session)
   -- Create buffers with basic options first (avoid bufhidden=wipe until in windows)
-  local left_buf = vim.api.nvim_create_buf(false, true)
+  local left_buf
+  if session.left.editable then
+    local acquired, acquire_err = document.acquire_buffer(session.left.editable)
+    if acquired then
+      left_buf = acquired
+      document.refresh_source_from_editable(session.left)
+    else
+      nvim.notify_warn(tostring(acquire_err))
+      session.left.editable = nil
+      session.preserve_left_buffer_lines = false
+    end
+  end
+  left_buf = left_buf or vim.api.nvim_create_buf(false, true)
+
   local left_overview_buf = session.overview_enabled and vim.api.nvim_create_buf(false, true) or nil
   local left_num_buf = vim.api.nvim_create_buf(false, true)
   local connector_buf = vim.api.nvim_create_buf(false, true)
@@ -118,11 +131,16 @@ local function create_buffers(session)
     end
   end
   right_buf = right_buf or vim.api.nvim_create_buf(false, true)
+
   local left_header_buf = session.status_enabled and vim.api.nvim_create_buf(false, true) or nil
   local center_header_buf = session.status_enabled and vim.api.nvim_create_buf(false, true) or nil
   local right_header_buf = session.status_enabled and vim.api.nvim_create_buf(false, true) or nil
   local panel_nav_buf = session.panel_enabled and vim.api.nvim_create_buf(false, true) or nil
   local panel_commit_buf = session.panel_enabled and vim.api.nvim_create_buf(false, true) or nil
+  if panel_nav_buf then
+    local nav_prefix = session.panel_mode == "review" and "diffbandit-review-" or "diffbandit-changes-"
+    pcall(vim.api.nvim_buf_set_name, panel_nav_buf, nav_prefix .. tostring(session.id))
+  end
   if panel_commit_buf then
     pcall(vim.api.nvim_buf_set_name, panel_commit_buf, "diffbandit-commit-" .. tostring(session.id))
   end
@@ -146,16 +164,23 @@ local function create_buffers(session)
       mode = session.panel_mode,
       details = session.panel_details,
       visible = false,
+      -- A review opened from the Git log shows the commit in the docked
+      -- log's detail pane, so its panel is just the file tree.
+      nav_only = session:docks_log(),
     }
   end
 
   -- Set non-destructive options first
-  set_buffer_options(left_buf, {
-    buftype = "nofile",
-    swapfile = false,
-    modifiable = false,
-    filetype = session.left.filetype,
-  })
+  if session.left.editable then
+    set_buffer_options(left_buf, { modifiable = true, filetype = session.left.filetype })
+  else
+    set_buffer_options(left_buf, {
+      buftype = "nofile",
+      swapfile = false,
+      modifiable = false,
+      filetype = session.left.filetype,
+    })
+  end
 
   if session.right.editable then
     set_buffer_options(right_buf, {
@@ -257,11 +282,13 @@ local function open_windows(session)
       })
       left_overview_win = open_sidecar_win(session.left_overview_buf, left_win, "left", session.overview_width)
     end
-    panel_commit_win = vim.api.nvim_open_win(session.panel.commit_buf, false, {
-      split = "below",
-      win = panel_nav_win,
-      height = panel_config.commit_height or 10,
-    })
+    if not session.panel.nav_only then
+      panel_commit_win = vim.api.nvim_open_win(session.panel.commit_buf, false, {
+        split = "below",
+        win = panel_nav_win,
+        height = panel_config.commit_height or 10,
+      })
+    end
   end
 
   if session.status_enabled then
@@ -341,6 +368,17 @@ local function winbar_spec(session)
   }
 end
 
+local function apply_left_source_window_options(session)
+  local hidden = session.overview_enabled
+  local highlight = hidden and layout.winhl.hidden_source or layout.winhl.source
+  local options = layout.win_opts.source(highlight, {
+    signcolumn = session.left.editable and "auto" or "no",
+    fillchars = hidden and layout.hidden_separator_fillchars() or nil,
+  })
+
+  set_window_options(session.left_win, options)
+end
+
 local function apply_right_source_window_options(session)
   local hidden = session.overview_enabled
   set_window_options(session.right_win, layout.win_opts.source(hidden and layout.winhl.hidden_source or layout.winhl.source, {
@@ -351,7 +389,11 @@ local function apply_right_source_window_options(session)
 end
 
 local function apply_window_options(session)
-  set_window_options(session.left_win, layout.win_opts.source())
+  if session.left.editable then
+    apply_left_source_window_options(session)
+  else
+    set_window_options(session.left_win, layout.win_opts.source())
+  end
 
   for _, win in ipairs({ session.left_overview_win, session.right_overview_win }) do
     if win then
@@ -361,9 +403,10 @@ local function apply_window_options(session)
     end
   end
 
-  for _, win in ipairs({ session.left_num_win, session.connector_win, session.right_num_win }) do
-    set_window_options(win, layout.win_opts.gutter())
-  end
+  -- The number pane | core | number pane separators are bridged, not drawn.
+  set_window_options(session.left_num_win, layout.win_opts.gutter(nil, true))
+  set_window_options(session.connector_win, layout.win_opts.gutter(nil, true))
+  set_window_options(session.right_num_win, layout.win_opts.gutter())
 
   apply_right_source_window_options(session)
 
@@ -388,12 +431,21 @@ local function apply_window_options(session)
   end
 end
 
+-- A quickfix jump replaces the focused pane's buffer before the session can
+-- react, and wiping a source pane ends the session. Sessions that follow the
+-- list keep their scratch panes alive and delete them in dispose.
+function M.source_scratch_bufhidden(session)
+  return session:follows_quickfix() and "hide" or "wipe"
+end
+
 -- Now that all buffers are displayed in windows, set bufhidden for cleanup:
 -- wipe for session-owned scratch buffers, hide for panel and editable buffers
 -- that outlive the layout.
 local function finalize_bufhidden(session)
+  set_buffer_options(session.left_buf, {
+    bufhidden = session.left.editable and "hide" or M.source_scratch_bufhidden(session),
+  })
   for _, field in ipairs({
-    "left_buf",
     "left_overview_buf",
     "right_overview_buf",
     "left_num_buf",
@@ -408,7 +460,9 @@ local function finalize_bufhidden(session)
       set_buffer_options(buf, { bufhidden = "wipe" })
     end
   end
-  set_buffer_options(session.right_buf, { bufhidden = session.right.editable and "hide" or "wipe" })
+  set_buffer_options(session.right_buf, {
+    bufhidden = session.right.editable and "hide" or M.source_scratch_bufhidden(session),
+  })
   if session.panel then
     for _, buf in ipairs({ session.panel.nav_buf, session.panel.commit_buf }) do
       if buf then
@@ -425,7 +479,11 @@ local function set_initial_focus(session)
   if session.panel_enabled and (config_mod.section(session.config, "git", "panel").focus_on_open or "panel") == "panel" then
     initial_win = session.panel.nav_win
   end
-  document.ensure_syntax_features(session.left_buf, session.left.filetype)
+  if session.left.editable then
+    document.ensure_language_features(session.left_buf, session.left.filetype)
+  else
+    document.ensure_syntax_features(session.left_buf, session.left.filetype)
+  end
   if session.right.editable then
     document.ensure_language_features(session.right_buf, session.right.filetype)
   else
@@ -441,6 +499,15 @@ local function set_initial_focus(session)
   vim.api.nvim_tabpage_set_var(session.tabpage, "diffbandit_title", session.title)
 end
 
+function M.apply_left_source_window_options(session)
+  apply_left_source_window_options(session)
+end
+
+-- A quickfix jump replaced a pane's buffer, which reverts its window options.
+function M.apply_source_window_options(session)
+  apply_window_options(session)
+end
+
 function M.apply_right_source_window_options(session)
   apply_right_source_window_options(session)
 end
@@ -449,7 +516,7 @@ M.winbar_spec = winbar_spec
 M._private = { source_buffer_name = source_buffer_name }
 
 function M.open(session)
-  vim.cmd("tabnew")
+  nvim.open_tab()
   session.tabpage = vim.api.nvim_get_current_tabpage()
   session.tabnr = vim.api.nvim_tabpage_get_number(session.tabpage)
 
@@ -459,11 +526,6 @@ function M.open(session)
   apply_window_options(session)
   session:resize_layout()
   finalize_bufhidden(session)
-
-  -- Set vertical split character to thin line
-  -- Global only: vim.opt would also reset the current window's local
-  -- fillchars (the hidden-separator windows set their own).
-  vim.opt_global.fillchars:append({ vert = "│" })
 
   set_initial_focus(session)
 end

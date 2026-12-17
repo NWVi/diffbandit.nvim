@@ -10,6 +10,7 @@ local diff_mod = require("diffbandit.diff")
 local connector_width = require("diffbandit.connector.width")
 local ui = require("diffbandit.util.ui")
 local kitty_canvas = require("diffbandit.kitty.canvas")
+local separator_bridge = require("diffbandit.connector.bridge")
 
 local set_buffer_options = nvim.set_buffer_options
 local get_win_view_topline = nvim.get_win_view_topline
@@ -198,6 +199,27 @@ local function render_empty_source_notice(buf, namespace, source)
   })
 end
 
+-- When the two sides disagree on a final newline, say so after the last
+-- line of the side without one (git's "\ No newline at end of file").
+local function eol_notice_line(source, other)
+  if not source or not other or source.eol ~= false or other.eol == false then
+    return nil
+  end
+  local total = #(source.lines or {})
+  return total > 0 and total or nil
+end
+
+local function render_eol_notice(buf, namespace, line)
+  if not line or not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  pcall(vim.api.nvim_buf_set_extmark, buf, namespace, line - 1, 0, {
+    virt_text = { { "  ⏎ No newline at end of file", "DiffBanditEofNotice" } },
+    virt_text_pos = "eol",
+    priority = 20,
+  })
+end
+
 -- Highlight lookup tables for left/right/connector panes
 local HIGHLIGHT_LEFT = {
   context = "DiffBanditContext",
@@ -237,7 +259,7 @@ local function write_source_text(self, left_lines, right_lines)
       and (self.written_left_lines ~= left_lines or self.written_left_buf ~= self.left_buf) then
     set_buffer_options(self.left_buf, { modifiable = true })
     vim.api.nvim_buf_set_lines(self.left_buf, 0, -1, false, left_lines)
-    set_buffer_options(self.left_buf, { modifiable = false })
+    set_buffer_options(self.left_buf, { modifiable = self.preserve_left_buffer_lines })
     self.written_left_lines = left_lines
     self.written_left_buf = self.left_buf
   end
@@ -245,7 +267,7 @@ local function write_source_text(self, left_lines, right_lines)
       and (self.written_right_lines ~= right_lines or self.written_right_buf ~= self.right_buf) then
     set_buffer_options(self.right_buf, { modifiable = true })
     vim.api.nvim_buf_set_lines(self.right_buf, 0, -1, false, right_lines)
-    set_buffer_options(self.right_buf, { modifiable = self.right.editable ~= nil })
+    set_buffer_options(self.right_buf, { modifiable = self.preserve_right_buffer_lines })
     self.written_right_lines = right_lines
     self.written_right_buf = self.right_buf
   end
@@ -345,7 +367,9 @@ local function build_render_context(self)
   else
     -- Project first, then mint the deadline — projection is one of the two
     -- most expensive stages and must not debit the solver budget.
-    route_paths = self:project_paths_for_viewport(paths)
+    -- Kitty ribbons do not use cell lanes or rail solvers, so skip O(N^2) lane
+    -- assignment when projecting for image mode.
+    route_paths = self:project_paths_for_viewport(paths, kitty and { skip_lanes = true } or nil)
     if kitty then
       -- Image connector: ribbons need no lanes or rails, so the solver (and
       -- its wall-clock budget) is skipped entirely. A shared merge bag is
@@ -441,15 +465,31 @@ local function build_render_context(self)
     end
 
     -- Underline / solid-band helpers ride the same viewport cache.
-    local underline_layout = {
-      left_number_width = 0,
-      connector_core_width = self.connector_core_width,
-      rail_spacing = 1,
-      sidecar_numbers = true,
-    }
-    local underline_data = connector.compute_underlines(
-      route_paths, connector.compute_active_bars(route_paths), underline_layout)
-    delete_origin_right_lines = underline_data.delete_origin_right_lines or {}
+    if kitty then
+      -- Kitty mode has no cell lanes or rails; only the set of delete-origin
+      -- right line numbers is needed for right-pane origin underlines.
+      delete_origin_right_lines = {}
+      for _, p in ipairs(route_paths) do
+        if p.kind == "delete"
+            and not p.embedded_in_change
+            and not p.overflow_hidden
+            and p.origin_display_row
+            and not p.synthetic_origin
+            and p.origin_right_line then
+          delete_origin_right_lines[p.origin_right_line] = true
+        end
+      end
+    else
+      local underline_layout = {
+        left_number_width = 0,
+        connector_core_width = self.connector_core_width,
+        rail_spacing = 1,
+        sidecar_numbers = true,
+      }
+      local underline_data = connector.compute_underlines(
+        route_paths, connector.compute_active_bars(route_paths), underline_layout)
+      delete_origin_right_lines = underline_data.delete_origin_right_lines or {}
+    end
     add_origin_row_has_transition = {}
     for _, p in ipairs(route_paths) do
       if p.kind == "add"
@@ -839,28 +879,30 @@ local function render_number_panes(self, ctx)
   for i = 1, ctx.right_rows_total do
     ctx.right_num_lines[i] = right_blank
   end
+  -- Every number sits between two blank cells; the cell facing the
+  -- connector is the triangle/wedge column (render_host *_triangle_col).
+  -- Numbers align away from the connector, toward their document (merge's
+  -- result→remote pair mirrors its sides). The right pane's stage marker
+  -- takes the outermost cell.
+  local right_marker = (self.right_stage_marker_width or 0) > 0
   for _, meta in ipairs(self.view.line_meta) do
     if meta.left_index then
       local left_row = left_map:first_row(meta.left_index)
-      if (self.left_stage_marker_width or 0) > 0 then
-        ctx.left_num_lines[left_row] = " "
-          .. format_display_number(source_display_number(self.left, meta.left_line), self.left_number_width, false)
-          .. " "
-      else
-        ctx.left_num_lines[left_row] = format_display_number(source_display_number(self.left, meta.left_line), self.left_number_width, false) .. " "
-      end
+      ctx.left_num_lines[left_row] = " "
+        .. format_display_number(source_display_number(self.left, meta.left_line), self.left_number_width,
+          not self.mirror_connector_sides)
+        .. " "
     end
     if meta.right_index then
       local right_row = right_map:first_row(meta.right_index)
-      if self.mirror_connector_sides then
-        ctx.right_num_lines[right_row] = format_display_number(source_display_number(self.right, meta.right_line), self.right_number_width, false) .. " "
-      elseif (self.right_stage_marker_width or 0) > 0 then
-        ctx.right_num_lines[right_row] = " "
-          .. format_display_number(source_display_number(self.right, meta.right_line), self.right_number_width, true)
-          .. (ctx.right_stage_markers[meta.right_index] or " ")
-      else
-        ctx.right_num_lines[right_row] = " " .. format_display_number(source_display_number(self.right, meta.right_line), self.right_number_width, true)
+      local text = " "
+        .. format_display_number(source_display_number(self.right, meta.right_line), self.right_number_width,
+          self.mirror_connector_sides == true)
+        .. " "
+      if right_marker and not self.mirror_connector_sides then
+        text = text .. (ctx.right_stage_markers[meta.right_index] or " ")
       end
+      ctx.right_num_lines[right_row] = text
     end
   end
 end
@@ -877,7 +919,7 @@ local function apply_buffer_lines(self, ctx)
   vim.api.nvim_buf_set_lines(self.connector_buf, 0, -1, false, ctx.connector_lines)
   self.structural_buffer_key = ctx.structural_key
 
-  set_buffer_options(self.left_buf, { modifiable = false })
+  set_buffer_options(self.left_buf, { modifiable = self.left.editable ~= nil })
   set_buffer_options(self.left_num_buf, { modifiable = false })
   set_buffer_options(self.right_buf, { modifiable = self.right.editable ~= nil })
   set_buffer_options(self.right_num_buf, { modifiable = false })
@@ -974,6 +1016,21 @@ local function clear_render_namespaces(self, ctx)
   end
   if full or (right_min and right_min <= 1) then
     render_empty_source_notice(self.right_buf, self.extmark_ns, self.right)
+  end
+
+  -- The final-newline notice sits on the last line: repaint it whenever
+  -- the clear window reached that line.
+  local function cleared(line, row_min, row_max)
+    return full or not row_min or not row_max or row_max < row_min
+      or (row_min <= line and line <= row_max)
+  end
+  local left_eof = eol_notice_line(self.left, self.right)
+  if left_eof and cleared(left_eof, left_min, left_max) then
+    render_eol_notice(self.left_buf, self.extmark_ns, left_eof)
+  end
+  local right_eof = eol_notice_line(self.right, self.left)
+  if right_eof and cleared(right_eof, right_min, right_max) then
+    render_eol_notice(self.right_buf, self.extmark_ns, right_eof)
   end
 end
 
@@ -1766,6 +1823,8 @@ function M.render(session)
         position_cursor = false,
         sync_gutters = not viewport_only,
         render_chrome = false,
+        -- Painted once below, after the route glyphs.
+        skip_separator_bridge = true,
       })
     end
   end
@@ -1777,6 +1836,14 @@ function M.render(session)
     stages.kitty_curves = kitty_timings.curves
     stages.kitty_raster = kitty_timings.raster
     stages.kitty_transmit = kitty_timings.transmit
+  end
+
+  -- Cell renderer: carry the core's edge cells across the hidden number
+  -- pane | core separators. The image renderer covers them itself.
+  if kitty_mode(session) then
+    separator_bridge.close(session)
+  else
+    separator_bridge.paint(session)
   end
 
   -- One clip field for ns + path clears; commit after both have unioned with

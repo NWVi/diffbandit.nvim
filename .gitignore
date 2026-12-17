@@ -81,4 +81,7 @@ tools/corpus/
 docs/demo/.frames/
 
 # Test dependencies (tests/deps.sh)
-deps/
+deps
+
+# Managed native Rust FFI library (:DiffBanditInstallNative)
+/lib/

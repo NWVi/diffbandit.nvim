@@ -16,6 +16,9 @@ CONTENTS                                                     *diffbandit*
  11. Configuration                                 |diffbandit-configuration|
  12. Lua API                                       |diffbandit-lua-api|
  13. Testing                                       |diffbandit-testing|
+ 14. Jujutsu (jj)                                  |diffbandit-jj|
+ 15. Mercurial (hg)                                |diffbandit-hg|
+ 15. Events                                        |diffbandit-events|
 
 ==============================================================================
 OVERVIEW                                            *diffbandit-overview*
@@ -50,20 +53,8 @@ With lazy.nvim:
 >
   {
     "CoreyKaylor/diffbandit.nvim",
-    cmd = {
-        "DiffBandit",
-        "DiffBanditBuffers",
-        "DiffBanditFolderDiff",
-        "DiffBanditGit",
-        "DiffBanditGitCurrent",
-        "DiffBanditCommitPanel",
-        "DiffBanditGitMenu",
-        "DiffBanditGitLog",
-        "DiffBanditGitCommit",
-        "DiffBanditGitCompare",
-        "DiffBanditGitCheckout",
-        "DiffBanditMerge",
-    },
+    build = ":DiffBandit native install",
+    cmd = { "DiffBandit", "DiffBanditLaunch" },
     opts = {},
   }
 <
@@ -84,67 +75,251 @@ Requirements:
 COMMANDS                                            *diffbandit-commands*
 
                                                         *:DiffBandit*
-:DiffBandit {left} {right}
-        Open a DiffBandit view comparing two files.
+:DiffBandit [subcommand] [args...]
+        Unified entry point for all DiffBandit commands with full tab
+        completion. Calling `:DiffBandit` with no arguments opens the Git
+        workflow menu (same as `:DiffBandit menu`). Run `:DiffBandit help`
+        for an in-editor command summary.
 
-                                                 *:DiffBanditBuffers*
-:DiffBanditBuffers {left-bufnr} {right-bufnr}
+        Legacy `:DiffBandit*` commands remain available as deprecated aliases
+        that emit a one-time warning per session showing the exact replacement
+        command; see |diffbandit-deprecated-commands|. Set
+        `deprecation_warnings = false` in |diffbandit.setup()| (or
+        `vim.g.diffbandit_deprecation_warnings = false`) to silence them.
+
+                                                   *:DiffBandit-diff*
+:DiffBandit diff {left} {right}
+        Open a DiffBandit view comparing two files. (Legacy `:DiffBandit
+        {left} {right}` still works with a deprecation warning.)
+
+                                                *:DiffBandit-buffers*
+:DiffBandit buffers {left-bufnr} {right-bufnr}
         Open a DiffBandit view comparing two loaded buffers.
 
-                                             *:DiffBanditFolderDiff*
-:DiffBanditFolderDiff {left-folder} {right-folder}
+                                              *:DiffBandit-from-diff*
+:DiffBandit from-diff
+        Open a DiffBandit tab from exactly two native diff windows in the
+        current tab (|-d|, |:diffsplit|, or |:diffthis|). The new tab
+        reuses the original editable buffers, including unsaved changes.
+        Read-only or non-modifiable buffers are shown as snapshots. Press
+        `q` to return to the native diff.
+
+                                                   *:DiffBandit-orig*
+:DiffBandit orig [buffer]
+        Compare a buffer, unsaved edits included, with the file on disk, like
+        |:DiffOrig|. Defaults to the current buffer. The right pane is the
+        buffer itself; the left is the file as stored, read again whenever
+        the buffer is written or re-read, so |:w| empties the diff. A file
+        that was never written compares against nothing.
+
+                                                 *:DiffBandit-folder*
+:DiffBandit folder {left-folder} {right-folder}
         Open a read-only recursive folder comparison.
 
-                                                     *:DiffBanditGit*
-:DiffBanditGit [flags] [--] [pathspec...]
+                                                    *:DiffBandit-git*
+:DiffBandit git [flags] [--] [pathspec...]
         Open a Git diff queue for the current repository. By default this uses
         all changes, including staged, unstaged, and untracked files.
 
-                                              *:DiffBanditGitCurrent*
-:DiffBanditGitCurrent [flags] [path]
+                                                *:DiffBandit-current*
+:DiffBandit current [flags] [path]
         Open a Git diff for the current buffer, or for the supplied path.
 
-                                             *:DiffBanditCommitPanel*
-:DiffBanditCommitPanel [flags] [--] [pathspec...]
+                                                 *:DiffBandit-commit*
+:DiffBandit commit [flags] [--] [pathspec...]
         Toggle the Git commit panel. When used outside an active Git diff
         session, it opens as a standalone side panel.
 
-                                                *:DiffBanditGitMenu*
-:DiffBanditGitMenu
-        Open a Git workflow action menu.
+                                                   *:DiffBandit-menu*
+:DiffBandit menu [flags] [--] [pathspec...]
+        Open a Git workflow action menu. Also invoked by bare `:DiffBandit`.
 
-                                                 *:DiffBanditGitLog*
-:DiffBanditGitLog [--all] [--max-count N] [--] [pathspec...]
+                                                    *:DiffBandit-log*
+:DiffBandit log [--all] [--max-count N] [--] [pathspec...]
         Open a read-only Git log browser. Press <CR> on a commit to review its
         changed files in a DiffBandit queue. In that review, `]r` steps to the
         next (older) commit in the log and `[r` to the previous (newer) one,
         staying on the same file when the commit touches it; with a pathspec
         this walks one file's history. Keys: `git.log_keys` in |diffbandit-configuration|.
 
-                                              *:DiffBanditGitCommit*
-:DiffBanditGitCommit {rev}
-        Open a read-only review of the files changed by {rev}.
+        The review takes the log's place and keeps it docked along its
+        bottom: <CR> on a commit closes the log where it was opened and opens
+        the review with the cursor still on that log row (in the dock), and
+        moving the cursor in the dock then swaps the review to the commit
+        under it (`git.log.follow`). The dock's detail pane shows the commit,
+        so the review's side panel lists only its files. `q` in the review
+        (diff, panel or dock) closes the review and the log together. `]c` `[c` `]f` `[f` `]d` `[d` `]s` `]r`
+        `[r` in the dock act on the review while the cursor stays in the log.
+        <Tab> in the dock goes to the diff and `C` to the commit panel; `L`
+        in either comes back, reopening a hidden dock. <CR> on a file in the
+        dock's detail pane opens the commit at that file. `gzg` hides the
+        dock and shows it again. `git.log.dock = false` turns the dock off;
+        the log then stays open and reviews open in their own tab.
 
-                                             *:DiffBanditGitCompare*
-:DiffBanditGitCompare [base] [target] [--direct]
+        Each row shows the hash, age, author, lines added and removed, refs,
+        and subject; the counts fill in once git has measured them. A detail
+        pane beside the list shows the commit under the cursor: refs, author
+        and committer, the full message, and its files with line counts.
+        `p` toggles the pane, `R` refreshes, and <CR> on a file in the pane
+        reviews the commit starting at that file. Options: `git.log`.
+
+                                               *:DiffBandit-branches*
+:DiffBandit branches [flags]
+        Open the full-width Branches & Divergence workspace.
+
+                                                *:DiffBandit-stashes*
+:DiffBandit stashes [flags]
+        Open the full-width Stashes workspace.
+
+                                                 *:DiffBandit-rebase*
+:DiffBandit rebase [base]
+        Open the visual interactive rebase planner.
+
+                                                   *:DiffBandit-show*
+:DiffBandit show [rev]
+        Open a read-only review of the files changed by [rev]. Without one,
+        uses the commit in the current fugitive buffer; see
+        |diffbandit-fugitive|.
+
+                                                *:DiffBandit-compare*
+:DiffBandit compare [base] [target] [--direct]
         Open a read-only comparison between two refs. Without refs, branch
         pickers are shown.
 
-                                            *:DiffBanditGitCheckout*
-:DiffBanditGitCheckout [branch]
+                                               *:DiffBandit-checkout*
+:DiffBandit checkout [branch]
         Switch to [branch], or prompt for one. The command refuses dirty
         worktrees and in-progress Git operations by default.
 
-                                                   *:DiffBanditMerge*
-:DiffBanditMerge [path]
+                                                 *:DiffBandit-reflog*
+:DiffBandit reflog
+        Open the Git Reflog Time Machine (or Jujutsu Operation Log in jj repos).
+
+                                                    *:DiffBandit-ops*
+:DiffBandit ops
+        Open the Jujutsu Operation Log Time Machine.
+
+                                                     *:DiffBandit-pr*
+:DiffBandit pr [number | --review-requested | --open | --mine | --drafts | --closed]
+        Open the `gh`-powered GitHub Pull Request Browser workspace, or jump
+        directly into PR Review Mode when given a PR [number] (e.g. `42` or
+        `#42`). Requires the GitHub CLI (`gh`) authenticated for the repo;
+        runs in pure Lua with zero working-tree disruption.
+
+        Inside PR Review Mode:
+          v / V         Toggle Viewed state / mark Viewed & jump next unviewed
+          u / t         Filter sidebar to unviewed files / files with threads
+          m / ]m / [m   Cycle scope (Full PR / Commit / Since Last Review)
+          c / s         Stage comment or ```suggestion``` (normal or visual)
+          <CR> / K      Open Thread Drawer for the current line (a reply, r resolve)
+          ]t / [t / H   Next/prev unresolved thread PR-wide / toggle resolved
+          T / P / X     Thread Inbox / PR Overview / CI Checks & failed logs
+          S / R / gx    Atomic Submit Review / Refresh (keeps drafts) / Web
+
+                                                  *:DiffBandit-merge*
+:DiffBandit merge [path]
         Open a three-pane resolver for an unmerged Git conflict. If [path] is
         omitted, the current buffer path is used.
 
-                                                   *:DiffBanditClose*
-:DiffBanditClose
+        The view follows the quickfix list: |:cnext|, |:cprev|, |:cfirst|,
+        |:cc|, and the like switch the panes to the entry's file and conflict
+        in place, from any pane or the quickfix window. This covers
+        vim-fugitive's `:Git mergetool`, whose list has one entry per hunk (the
+        Nth entry of a file selects its Nth conflict; |:cnfile| skips to the
+        next file). An entry for a file with no unresolved conflict, such as
+        one you just resolved with `:w`, leaves the view where it is.
+
+        While a file is open here its buffer holds the merge result, not the
+        conflict markers. Closing the view or moving to another file puts back
+        what the buffer held before, unless you edited or resolved it. Unsaved
+        edits are kept when you move between files, and resume when you return.
+        If you close the view with edits unsaved, they stay in the file's
+        buffer: `:w` then writes them without staging, like any other edit.
+
+                                                  *diffbandit-fugitive*
+Working with vim-fugitive~
+
+Git commands work from fugitive's buffers. The status buffer stands for its
+repository, and `fugitive://` object buffers stand for their file, so
+`:DiffBandit current` on `:Gedit HEAD~1:a.txt` shows a.txt's current changes,
+not that revision.
+
+In the status buffer, the line under the cursor counts: `:DiffBandit current`
+shows that file (its staged changes in the Staged section, unstaged otherwise),
+`:DiffBandit merge` resolves that conflict, and `:DiffBandit show` reviews an
+unpushed commit.
+
+Fugitive's commands open their own views by default. To have them open DiffBandit
+instead, set `fugitive.auto_open` in |diffbandit.setup()|: >lua
+    require("diffbandit").setup({ fugitive = { auto_open = true } })
+    -- or choose flows:
+    require("diffbandit").setup({
+      fugitive = { auto_open = { mergetool = true, difftool = true, dd = true } },
+    })
+<
+  mergetool   `:Git mergetool` opens the merge view on the first conflict.
+  difftool    `:Git difftool [range]` opens a diff view on the first change.
+  dd          `dd` in the status buffer opens the file under the cursor, or the
+              merge view for a conflict. On any other line it stays fugitive's.
+
+A view already open in the tab follows the new list rather than opening another.
+`:Git! difftool` does not jump to an entry, so it opens nothing. `:Git difftool -y`,
+|:Gdiffsplit|, and |:Gclog| keep their own behavior.
+
+Repository diff views (`:DiffBandit git`, `:DiffBandit current`, and the commit
+and compare reviews) follow the quickfix list as the merge view does, so
+`:Git difftool` followed by `:DiffBandit current` walks with |:cnext|. The
+entry's line number picks the nearest change, and an entry for a file with no
+changes leaves the view where it is. Plain `:DiffBandit diff` views do not
+follow the list.
+
+The list's comparison wins. Opening a view from a `:Git difftool [range]` entry
+shows that range unless you pass a mode such as `--staged`, and walking the list
+moves the view to each entry's comparison. The exception is `:Git difftool
+--cached <commit>` with a commit other than HEAD, which DiffBandit cannot show;
+the view keeps its comparison.
+
+|:Gclog| walks commits: with a view open, each entry moves it to that commit's
+review, and a commit with no changes leaves it where it is. Without an argument,
+`:DiffBandit show` reviews the commit in the current fugitive buffer.
+
+                                                  *:DiffBandit-close*
+:DiffBandit close
         Close the DiffBandit view in the current tab: a diff, merge, or folder
         session together with its tab page, or a standalone commit panel.
         Equivalent to pressing `q`.
+
+                                                   *:DiffBandit-undo*
+:DiffBandit undo
+        Undo the last DiffBandit action for the current file.
+
+                                                   *:DiffBandit-hunk*
+:[range]DiffBandit hunk {action}
+        Run a hunk action on the active DiffBandit diff:
+          toggle             Toggle the staged state of the active Git hunk.
+          stage              Stage the active Git hunk.
+          unstage            Unstage the active Git hunk.
+          discard            Discard the active Git hunk from the worktree.
+          apply-left         Apply the left side to the right target (accepts
+                             [range] for editable diffs).
+          apply-right        Apply the right side to the left target (accepts
+                             [range] for editable diffs).
+          apply-left-others  Apply the left side to every hunk except the
+                             active one (editable diffs only).
+          apply-right-others Apply the right side to every hunk except the
+                             active one (editable diffs only).
+
+                                                 *:DiffBandit-native*
+:DiffBandit native [status|install] [flags]
+        Inspect or install the optional `libdiffbandit_ffi` native Rust core:
+          status             Show whether DiffBandit is using Rust or pure Lua.
+          install [flags]    Download (or build with `--source`) the native
+                             core. Pass `--force` (or `:DiffBandit! native
+                             install`) to reinstall.
+
+                                                   *:DiffBandit-help*
+:DiffBandit help
+        Open an in-editor floating summary of `:DiffBandit` subcommands.
 
                                                   *:DiffBanditLaunch*
 :DiffBanditLaunch
@@ -152,33 +327,42 @@ COMMANDS                                            *diffbandit-commands*
         |diffbandit-launcher|. It reads its arguments from the environment
         the script sets and refuses to run otherwise.
 
-                                           *:DiffBanditToggleStageHunk*
-:DiffBanditToggleStageHunk
-        Toggle the staged state of the active Git hunk.
+                                      *diffbandit-deprecated-commands*
+Deprecated commands (scheduled for removal in v0.6.0)~
 
-                                                  *:DiffBanditStageHunk*
-:DiffBanditStageHunk
-        Stage the active Git hunk.
+The legacy top-level commands below still work and warn once per session with
+the exact replacement command:
 
-                                                *:DiffBanditUnstageHunk*
-:DiffBanditUnstageHunk
-        Unstage the active Git hunk.
-
-                                                *:DiffBanditDiscardHunk*
-:DiffBanditDiscardHunk
-        Discard the active Git hunk from the worktree.
-
-                                              *:DiffBanditApplyLeftHunk*
-:DiffBanditApplyLeftHunk
-        Apply the left side of the active hunk to the right target.
-
-                                             *:DiffBanditApplyRightHunk*
-:DiffBanditApplyRightHunk
-        Apply the right side of the active hunk to the left target.
-
-                                                        *:DiffBanditUndo*
-:DiffBanditUndo
-        Undo the last DiffBandit action for the current file.
+  *:DiffBanditBuffers*           -> |:DiffBandit-buffers|
+  *:DiffBanditFromDiff*          -> |:DiffBandit-from-diff|
+  *:DiffBanditOrig*              -> |:DiffBandit-orig|
+  *:DiffBanditFolderDiff*        -> |:DiffBandit-folder|
+  *:DiffBanditGit*               -> |:DiffBandit-git|
+  *:DiffBanditGitCurrent*        -> |:DiffBandit-current|
+  *:DiffBanditCommitPanel*       -> |:DiffBandit-commit|
+  *:DiffBanditGitMenu*           -> |:DiffBandit-menu|
+  *:DiffBanditGitLog*            -> |:DiffBandit-log|
+  *:DiffBanditGitBranches*       -> |:DiffBandit-branches|
+  *:DiffBanditGitStashes*        -> |:DiffBandit-stashes|
+  *:DiffBanditGitRebase*         -> |:DiffBandit-rebase|
+  *:DiffBanditGitCommit*         -> |:DiffBandit-show|
+  *:DiffBanditGitCompare*        -> |:DiffBandit-compare|
+  *:DiffBanditGitCheckout*       -> |:DiffBandit-checkout|
+  *:DiffBanditGitReflog*         -> |:DiffBandit-reflog|
+  *:DiffBanditJjOps*             -> |:DiffBandit-ops|
+  *:DiffBanditMerge*             -> |:DiffBandit-merge|
+  *:DiffBanditClose*             -> |:DiffBandit-close|
+  *:DiffBanditUndo*              -> |:DiffBandit-undo|
+  *:DiffBanditInstallNative*     -> |:DiffBandit-native| (`native install`)
+  *:DiffBanditNativeStatus*      -> |:DiffBandit-native| (`native status`)
+  *:DiffBanditToggleStageHunk*   -> |:DiffBandit-hunk| (`hunk toggle`)
+  *:DiffBanditStageHunk*         -> |:DiffBandit-hunk| (`hunk stage`)
+  *:DiffBanditUnstageHunk*       -> |:DiffBandit-hunk| (`hunk unstage`)
+  *:DiffBanditDiscardHunk*       -> |:DiffBandit-hunk| (`hunk discard`)
+  *:DiffBanditApplyLeftHunk*     -> |:DiffBandit-hunk| (`hunk apply-left`)
+  *:DiffBanditApplyRightHunk*    -> |:DiffBandit-hunk| (`hunk apply-right`)
+  *:DiffBanditApplyLeftOthers*   -> |:DiffBandit-hunk| (`hunk apply-left-others`)
+  *:DiffBanditApplyRightOthers*  -> |:DiffBandit-hunk| (`hunk apply-right-others`)
 
 ==============================================================================
 DEFAULT MAPPINGS                                  *diffbandit-mappings*
@@ -200,10 +384,18 @@ keymap pickers explain them too.
 Diff view mappings:
 
                                                         *diffbandit-]c*
-  ]c            Jump to the next hunk.
+  ]c            Jump to the next hunk. Set by `navigation.hunk_keys.next`;
+                false disables it.
 
                                                         *diffbandit-[c*
-  [c            Jump to the previous hunk.
+  [c            Jump to the previous hunk. Set by `navigation.hunk_keys.prev`;
+                false disables it.
+
+Hunk jumps step from the active hunk while the cursor is still where the last
+jump left it. Once the cursor has moved (`G`, a search, a click), they go to
+the next or previous hunk from the cursor, like Vim's own |]c| and |[c|: inside
+a hunk, |diffbandit-[c| returns to that hunk's top first. Pressed in the commit
+panel or the Git log dock, they always step from the active hunk.
 
                                                         *diffbandit-]f*
   ]f            Jump to the next changed file in a Git queue.
@@ -219,6 +411,14 @@ Diff view mappings:
   [r            In a commit review opened from the log, open the previous
                 (newer) commit in place.
 
+                                                        *diffbandit-gzg*
+  gzg           In a commit review opened from the log, show or hide the
+                log docked along the bottom of the review.
+
+                                                        *diffbandit-L*
+  L             In a commit review opened from the log, focus the docked
+                log, opening it if hidden.
+
                                                         *diffbandit-[d*
   [d            Align both panes to the top of their documents.
 
@@ -228,6 +428,16 @@ Diff view mappings:
                                                         *diffbandit-]s*
   ]s            Snap the other pane to the line facing the cursor line,
                 preserving the cursor's screen offset.
+
+                                                       *diffbandit-gf*
+  gf            Open the file in a new tab at the cursor line (and column).
+                A Git or jj review opens the working-tree file: a line from
+                the left pane, or from an older version (a commit opened from
+                the log, the index), is carried to the matching line of the
+                file as it is now. A deleted file has nothing to open. Set by
+                `navigation.open_file_key` (false disables it);
+                `navigation.open_file_cmd` (default "tabedit") is the command
+                that opens the file.
 
                                                         *diffbandit-C*
   C             Open or focus the commit panel for the current Git file.
@@ -241,6 +451,20 @@ Diff view mappings:
                                                        *diffbandit-<<*
   <<            Apply the right side to the left target.
 
+  {Visual}>>    Editable diffs only: apply the left side to every hunk the
+  {Visual}<<    selected lines touch (`<<`: the right side), in one undo
+                step. A deletion counts when the selection reaches the
+                lines on both sides of it.
+
+                                                       *diffbandit-g>*
+  g>            Editable diffs only: apply the left side to every other
+                hunk, so the right keeps only the hunk under the cursor.
+                For picking one hunk in `jj squash -i` or `jj split`.
+
+                                                       *diffbandit-g<*
+  g<            Editable left side only: apply the right side to every
+                other hunk, so the left keeps only the hunk under the cursor.
+
                                                         *diffbandit-u*
   u             Undo the last DiffBandit hunk action for the current file.
 
@@ -248,19 +472,23 @@ Diff view mappings:
   gzp           Show or hide the commit panel for a Git diff.
 
                                                         *diffbandit-q*
-  q             Close the diff session. Set by `navigation.close_key`;
+  q             Close the current DiffBandit view (diff, log, branches,
+                stashes, reflog, ops, rebase, PR browser, and popups; also
+                acts as the default for panel, folder, and merge views unless
+                their own `keys.close` is set). Set by `navigation.close_key`;
                 false disables it.
 
 At a file boundary, |diffbandit-]c| and |diffbandit-[c| first notify that the
 next press will move to the next or previous file. This keeps file navigation
-deliberate while reviewing a Git queue.
+deliberate while reviewing a Git queue. Set `navigation.confirm_file_boundary`
+to false to move on the first press instead.
 
 ==============================================================================
 FOLDER DIFF                                      *diffbandit-folder-diff*
 
 Open a read-only recursive folder comparison with:
 >
-  :DiffBanditFolderDiff path/to/left path/to/right
+  :DiffBandit folder path/to/left path/to/right
 <
 
 DiffBandit aligns matching relative paths from both folder roots and compares
@@ -277,6 +505,12 @@ Folder diff mappings:
   s              Change the status filter.
   R              Refresh the folder comparison.
   q              Close the folder diff.
+  <<             Editable folders only (`diffbandit edit`): make the right
+                 file or directory match the left. A right-only entry is
+                 removed, a left-only one restored, a changed one reset.
+                 Under `jj split` this moves the entry out of the first
+                 commit.
+  u              Editable folders only: undo the last <<.
 
 Opening a file row creates a child DiffBandit file diff. Pressing q in that
 child diff returns to the original folder comparison with the selected row
@@ -285,8 +519,8 @@ restored.
 ==============================================================================
 GIT DIFFS                                                *diffbandit-git*
 
-Git flags supported by |:DiffBanditGit|, |:DiffBanditGitCurrent|, and
-|:DiffBanditCommitPanel|:
+Git flags supported by |:DiffBandit-git|, |:DiffBandit-current|, and
+|:DiffBandit-commit|:
 
   --staged        Show staged changes only.
   --cached        Alias for --staged.
@@ -300,22 +534,22 @@ Git flags supported by |:DiffBanditGit|, |:DiffBanditGitCurrent|, and
 
 Examples:
 >
-  :DiffBanditGit
-  :DiffBanditGit --staged
-  :DiffBanditGit --base main
-  :DiffBanditGit --rev main..HEAD
-  :DiffBanditGit -- -- lua/diffbandit
-  :DiffBanditGitCurrent
+  :DiffBandit git
+  :DiffBandit git --staged
+  :DiffBandit git --base main
+  :DiffBandit git --rev main..HEAD
+  :DiffBandit git -- -- lua/diffbandit
+  :DiffBandit current
 <
 
 Git workflow helpers:
 >
-  :DiffBanditGitMenu
-  :DiffBanditGitLog --all --max-count 50
-  :DiffBanditGitCommit HEAD
-  :DiffBanditGitCompare main feature
-  :DiffBanditGitCompare main feature --direct
-  :DiffBanditGitCheckout feature
+  :DiffBandit menu
+  :DiffBandit log --all --max-count 50
+  :DiffBandit show HEAD
+  :DiffBandit compare main feature
+  :DiffBandit compare main feature --direct
+  :DiffBandit checkout feature
 <
 
 Commit and branch review views are read-only Git queues. They reuse normal
@@ -390,38 +624,38 @@ External tool mode works outside any repository:
   git config --global mergetool.diffbandit.trustExitCode true
   git config --global difftool.diffbandit.cmd 'diffbandit diff "$LOCAL" "$REMOTE"'
 <
-jj setup (`~/.config/jj/config.toml`):
->toml
-  [merge-tools.diffbandit]
-  program = "diffbandit"
-  merge-args = ["merge", "$base", "$left", "$right", "$output", "--path", "$path"]
-  edit-args = ["edit", "$left", "$right"]
-  diff-args = ["diff", "$left", "$right"]
-  merge-tool-edits-conflict-markers = false
-
-  [ui]
-  merge-editor = "diffbandit"
-  diff-editor = "diffbandit"
-<
+See |diffbandit-jj| for the jj configuration.
 
 ==============================================================================
 COMMIT PANEL                                  *diffbandit-commit-panel*
 
-Open the panel with |:DiffBanditCommitPanel| or press |diffbandit-C| from a
-Git diff opened by |:DiffBanditGit|.
+Open the panel with |:DiffBandit-commit| or press |diffbandit-C| from a
+Git diff opened by |:DiffBandit-git|.
 
 Panel mappings:
 
   j / k         Move through changed files and preview the selected file.
-  <CR>          Focus the diff for the selected file.
+  <CR>          Focus the diff for the selected file, or collapse/expand
+                the selected folder in tree view.
+  t             Toggle between the flat list and the folder tree view.
+  za            Collapse/expand the selected folder in tree view; on a
+                file, collapse the folder holding it. The tree lists
+                files in the same order as ]f / [f. Opening a file
+                inside a collapsed folder expands it.
   ]c / [c       Navigate hunks in the selected file preview.
+  J / K         Scroll the previewed diff half a page down / up while the
+                cursor stays in the panel; a count scrolls that many half
+                pages. The scroll lock moves the other pane. In a read-only
+                review they work from the details window too.
   <Space>       Toggle staged state for the selected file.
   a             Open file actions for the selected file.
+  gf            Open the selected file in a new tab at the active hunk: the
+                first hunk, or the one ]c / [c moved to. See |diffbandit-gf|.
   cc            Focus the commit message window.
   R             Refresh the panel.
   gzp           Hide the panel, keeping the diff open.
   q             Close the whole view: the diff or merge resolver with its
-                tab page, or the standalone panel. Same as |:DiffBanditClose|.
+                tab page, or the standalone panel. Same as |:DiffBandit-close|.
 
 Closing a view keeps an unfinished commit message: it is saved for the
 repository and restored by the next commit panel opened there. Committing
@@ -462,6 +696,12 @@ Merge mappings:
   <<            Accept remote/incoming into the result.
   gb            Accept both sides, local then remote.
   gA            Apply non-conflicting changes from both sides.
+  gs            Resolve the conflict at the cursor if it is simple: both
+                sides changed the same lines, but their word-level edits
+                don't collide (base foo(a, b), local foo(a, b, c), remote
+                bar(a, b) resolves to bar(a, b, c)).
+  gS            Resolve every simple conflict in the file. One u reverts
+                the whole pass; nothing is staged until :w.
   ]s            Snap the other two panes to the line facing the cursor line,
                 preserving the cursor's screen offset.
   gzp           Toggle the commit panel.
@@ -469,6 +709,14 @@ Merge mappings:
   gzl           Toggle the right (remote) pane.
   gza           Show all hidden panes and the panel.
   :w            Write the result and mark the file resolved with git add.
+
+Simple conflicts: edits collide when they overlap, touch, or only whitespace
+separates them. A second pass ignores whitespace, so a whitespace-only edit
+doesn't block the other side's real change; set
+merge.simple_resolve.ignore_whitespace = false to skip it. Conflicts already
+accepted or edited by hand are skipped, and the result header counts the
+auto-resolved ones. merge.auto_resolve_simple = true runs gS when a conflict
+file opens; merge.auto_apply_non_conflicting = true runs gA.
 
 Hiding a pane or the panel gives its width to the remaining panes, for
 focusing on the editable result on narrow screens. The center result pane is
@@ -485,6 +733,10 @@ Git hunk actions operate on the active hunk in Git diff sessions:
   <Space>       Stage an unstaged hunk or unstage a staged hunk in all mode.
   >>            Apply the left side of the hunk to the right target.
   <<            Apply the right side of the hunk to the left target.
+  {Visual}>>    Editable diffs: apply the left side to every selected hunk.
+  {Visual}<<    Editable diffs: apply the right side to every selected hunk.
+  g>            Editable diffs: apply the left side to every other hunk.
+  g<            Editable diffs: apply the right side to every other hunk.
   u             Undo DiffBandit apply/stage actions in reverse order.
 
 Remap these with `actions.keys`, or set a key to false to leave it unmapped.
@@ -511,6 +763,10 @@ Common configuration:
       initial_focus = "right",
       align_on_jump = true,
       align_strategy = "change_top",
+      hunk_keys = {
+        next = "]c",
+        prev = "[c",
+      },
       document_keys = {
         top = "[d",
         bottom = "]d",
@@ -518,6 +774,8 @@ Common configuration:
       snap_key = "]s",
       close_key = "q",
       help_key = "g?",
+      open_file_key = "gf",
+      open_file_cmd = "tabedit",
     },
     git = {
       default_mode = "all",
@@ -530,11 +788,33 @@ Common configuration:
       log_keys = {
         next = "]r", -- older commit in the log
         prev = "[r", -- newer commit in the log
+        toggle_dock = "gzg", -- show or hide the docked log
+        focus_dock = "L",    -- focus the docked log
+      },
+      log = {
+        details = true,            -- detail pane beside the log
+        details_width = 0.4,       -- fraction of the log window it takes
+        details_min_columns = 100, -- narrower logs open without it
+        dock = true,               -- reviews replace the log and dock it below
+        dock_height = 12,
+        follow = true,             -- moving in the dock opens that commit
+        follow_debounce_ms = 150,
+        keys = {
+          toggle_details = "p",
+          refresh = "R",
+          focus_diff = "<Tab>", -- in a review's dock: back to the diff
+          focus_panel = "C",    -- in a review's dock: the commit panel
+        },
       },
       panel = {
         width = 42,
         commit_height = 10,
         preview_on_cursor = true,
+        view = "list",          -- or "tree"
+        tree = {
+          indent = 2,
+          icons = { open = "▾", closed = "▸" },
+        },
         keys = {
           toggle_stage = "<Space>",
           focus_diff = "<CR>",
@@ -542,15 +822,23 @@ Common configuration:
           focus_commit = "cc",
           file_actions = "a",
           toggle_amend = "<Space>",
+          toggle_view = "t",
+          toggle_dir = "za",
           refresh = "R",
           toggle_panel = "gzp",
           close = "q",
+          scroll_diff_down = "J",
+          scroll_diff_up = "K",
         },
       },
     },
     merge = {
       result_initial_content = "base",
       auto_apply_non_conflicting = false,
+      auto_resolve_simple = false,
+      simple_resolve = {
+        ignore_whitespace = true,
+      },
       resolve_on_write = true,
       line_endings = {
         warn = true,
@@ -562,6 +850,8 @@ Common configuration:
         accept_remote = "<<",
         accept_both = "gb",
         apply_non_conflicting = "gA",
+        resolve_simple = "gs",
+        resolve_all_simple = "gS",
         focus_panel = "C",
         snap = "]s",
         toggle_panel = "gzp",
@@ -607,6 +897,11 @@ Common configuration:
       connector_width = 9,
       connector_max_width = 9,
       scroll_debounce_ms = 16,
+      -- Scrolling one source pane scrolls the other through the diff; it holds
+      -- at an added/deleted block's origin. false scrolls each pane on its own.
+      scroll_lock = true,
+      -- Scrolling one source pane sideways shows the same columns in the other.
+      horizontal_scroll_lock = true,
       split_blend = 0.3,
       overview = {
         enabled = true,
@@ -643,6 +938,8 @@ Common configuration:
         toggle_stage = "<Space>",
         apply_left = ">>",
         apply_right = "<<",
+        apply_left_others = "g>",
+        apply_right_others = "g<",
         undo = "u",
       },
       staged_indicator = {
@@ -666,6 +963,7 @@ LUA API                                              *diffbandit-lua-api*
   diffbandit.setup({})
   diffbandit.files("left.txt", "right.txt")
   diffbandit.buffers(left_bufnr, right_bufnr)
+  diffbandit.orig(bufnr)                  -- buffer vs. file on disk
   diffbandit.folder_diff("left-dir", "right-dir")
   diffbandit.git({ mode = "all" })
   diffbandit.git_file(nil, { mode = "all" })
@@ -687,8 +985,128 @@ LUA API                                              *diffbandit-lua-api*
   diffbandit.discard_hunk()
   diffbandit.apply_left_hunk()
   diffbandit.apply_right_hunk()
+  diffbandit.apply_left_range(first, last)
+  diffbandit.apply_right_range(first, last)
+  diffbandit.apply_left_others()
+  diffbandit.apply_right_others()
   diffbandit.undo()
+
+  diffbandit.get_session()                  -- current-tab snapshot, or nil
+  diffbandit.get_session(tabpage)           -- that tab
+  diffbandit.get_sessions()                 -- all live sessions, by tabpage
+  diffbandit.get_session_files()            -- { file_index, file_count, files }
+  diffbandit.goto_file(path)                -- current-tab queue: jump to the entry
+  diffbandit.goto_file(tabpage, path)       -- that tab
 <
+                                                *diffbandit-editable-left*
+In a two-file view (|diffbandit-lua-api| `files()`) the right pane is the real
+file buffer: `>>` copies the current hunk into it as an ordinary edit, `u`
+undoes it and `:w` saves. `g>` keeps only the hunk under the cursor: it
+applies the left side to every other hunk in one undo step, which picks a
+single hunk out of many in `jj squash -i` or `jj split`. In Visual mode,
+`>>` applies every hunk the selection touches. Pass `{ editable_left = true }` to make the left
+pane the real file buffer too, so `<<` copies the current right hunk into it:
+>
+  diffbandit.files("source.txt", "live.txt", { editable_left = true })
+<
+Each action changes only its target buffer; unsaved buffers survive closing
+the view. If a file changes on disk after it was read, hunk actions into it
+stop until you reload it (|:edit|). Diffing a file against itself keeps the
+left side read-only. Git diff sessions are not affected.
+
+The same `editable_left` option applies to `buffers()`. Its right pane
+uses the original buffer by default. Set `editable_right = false` to
+use a read-only snapshot on the right instead.
+
+==============================================================================
+EVENTS                                                   *diffbandit-events*
+
+To allow user customization and integration of external tools, certain |User|
+autocmd events are triggered under common circumstances. Each event carries a
+documented, function-free `data` table. Register a handler with
+|nvim_create_autocmd()|:
+
+>
+  vim.api.nvim_create_autocmd("User", {
+    pattern = "DiffBandit*",
+    callback = function(args)
+      local event, data = args.match, args.data
+    end,
+  })
+<
+
+Events fire synchronously once internal state is consistent: open events after
+the session is registered, close events after it is disposed. A handler that
+needs the fully-painted UI should schedule its own work with |vim.schedule()|.
+
+# Session events ~
+
+                                                  *DiffBanditSessionOpen*
+- `DiffBanditSessionOpen` - just after a diff, merge, or folder session
+  opens. `data` is a curated snapshot:
+    <id>                 session id
+    <tabpage>            tabpage the session lives in
+    <kind>               "diff" | "merge" | "folder"
+    <vcs>                "git" | "jj" | nil (queue backend, when a queue exists)
+    <git_root>           repository root (queue-backed or merge)
+    <left_buf>           left pane buffer (diff, folder)
+    <right_buf>          right pane buffer (diff, folder)
+    <has_left>           left pane exists (diff, folder)
+    <has_right>          right pane exists (diff, folder)
+    <is_left_editable>   left pane editable (diff)
+    <is_right_editable>  right pane editable (diff)
+    <left_path>          left file path, absolute (diff)
+    <right_path>         right file path, absolute (diff)
+    <left_relpath>       left file path, git-relative (diff)
+    <right_relpath>      right file path, git-relative (diff)
+    <local_buf>          "local" side buffer (merge)
+    <remote_buf>         "remote" side buffer (merge)
+    <result_buf>         result buffer (merge)
+    <path>               conflicted file path (merge)
+    <title>              folder title (folder)
+    <left_root>          left folder root (folder)
+    <right_root>         right folder root (folder)
+    <file_index>         active file index (queue-backed)
+    <file_count>         number of files (queue-backed)
+    <files>              { { path, old_path }, ... } (queue-backed)
+
+                                                  *DiffBanditSessionClose*
+- `DiffBanditSessionClose` - after a session is disposed. `data` is
+  `{ tabpage, id, kind }`. Fires exactly once per session; closing an
+  already-disposed session is a no-op.
+
+# File and queue events ~
+
+                                                  *DiffBanditFileChanged*
+- `DiffBanditFileChanged` - just after the active file changes in a
+  queue-backed diff session (|diffbandit-]f|, |diffbandit-[f|). `data`
+  fields:
+    <tabpage>     tabpage the session lives in
+    <id>          session id
+    <kind>        "diff"
+    <path>        new queue entry path
+    <old_path>    rename source of the new entry
+    <file_index>  active file index
+    <file_count>  number of files
+  Reloading the entry already on screen does not emit this event. When the
+  queue empties, `path` and `file_index` are nil and `file_count` is 0.
+
+                                                  *DiffBanditQueueChanged*
+- `DiffBanditQueueChanged` - after a queue-backed session rebuilds its file
+  queue. `data` fields:
+    <tabpage>     tabpage the session lives in
+    <id>          session id
+    <kind>        "diff"
+    <file_index>  active file index
+    <file_count>  number of files
+    <files>       { { path, old_path }, ... }
+
+Read the current state with the |diffbandit-lua-api| getters `get_session()`,
+`get_sessions()`, and `get_session_files()`. Each returns a fresh, curated
+snapshot (never a live reference to internal session state), so a consumer may
+mutate the result freely. `goto_file(path)` (or `goto_file(tabpage, path)`)
+jumps a queue-backed session to the entry whose `path` or `old_path` matches
+(a git-relative or absolute path).
 
 ==============================================================================
 TESTING                                              *diffbandit-testing*
@@ -709,4 +1127,77 @@ binary diffs, and scrolling behavior without a terminal. `tests/smoke/tmux.sh`
 repeats one check in a real TUI under tmux.
 
 ==============================================================================
+
+==============================================================================
+JUJUTSU (JJ)                                                  *diffbandit-jj*
+
+In a jj workspace (colocated or not), the Git commands, the launcher, and the
+commit panel use the jj backend automatically. `vcs.prefer = "git"` forces Git
+in a colocated repository. Revisions accept jj revsets.
+
+The jj "squash workflow" maps onto staging:
+
+  unstaged view (default)   @-  -> @   (what `jj diff` shows)
+  staged view (--cached)    @-- -> @-
+  all view                  @-- -> @   (with stage indicators)
+  stage hunk/file           moves it from @ into the staging change @-
+                            (@ keeps its content)
+  unstage hunk/file         moves it from @- back into @
+  discard                   restores the file in @ from @-
+  commit (:w)               describes the staging change and opens a fresh
+                            one under @; with nothing staged, all of @ is
+                            committed; without a staging change, `jj commit`
+  amend                     stages into and re-describes the commit @-
+  conflicts                 `jj resolve --list` entries open the merge
+                            resolver; :w writes the working copy
+  checkout                  `jj new <rev>`
+
+The staging change is an undescribed, mutable @-. When @- is a described
+commit, the first stage from the unstaged view creates an empty staging
+change under @ (`jj new --insert-before @`), so an existing commit is never
+changed by accident. Amend changes that commit instead: it abandons an empty
+staging change left by the last commit, stages straight into @-, and :w
+rewrites its description. `jj.default_mode = "all"` opens the all view.
+
+Merge and diff editor for `jj resolve`, `jj split`, `jj squash -i`:
+>toml
+  [merge-tools.diffbandit]
+  program = "diffbandit"
+  merge-args = ["merge", "$base", "$left", "$right", "$output", "--path", "$path"]
+  edit-args = ["edit", "$left", "$right"]
+  diff-args = ["diff", "$left", "$right"]
+  merge-tool-edits-conflict-markers = false
+
+  [ui]
+  merge-editor = "diffbandit"
+  diff-editor = "diffbandit"
+<
+Conflicts with more than two sides, or that involve a deletion, are left to
+`jj resolve`. When @ is a merge commit the review lists only its conflicts.
+
+==============================================================================
+MERCURIAL (HG)                                                *diffbandit-hg*
+
+In a Mercurial repository (`.hg` with `hg` on PATH), the diff, commit panel,
+log, branches/bookmarks, and 3-way merge views switch to the Mercurial backend
+automatically (`vcs.prefer = "hg"` forces it).
+
+Supported workflows:
+  working-copy diff   `hg status -C` against `.` (including renames/untracked)
+  commit panel        <Space> selects/deselects files for `hg commit` (running
+                      `hg add` on selected untracked files); :w commits
+                      selected files or all tracked changes; amend uses
+                      `hg commit --amend`; discard uses `hg revert`; ignore
+                      appends to `.hgignore`
+  log & history       `hg log` DAG, commit review, `hg graft` (y), `hg backout` (v)
+  branches/bookmarks  `hg bookmarks` and `hg branches`, `hg update`, `hg merge`,
+                      `hg pull` / `hg push`
+  3-way merge         `hg resolve --list` opens the 3-way resolver against
+                      `ancestor(p1(), p2())`, `p1()`, and `p2()`; resolving
+                      writes the file and runs `hg resolve -m`
+
+Limits: hunk-level staging is not supported in Mercurial (hunk discard to the
+working tree works normally), and Git-only workspaces (stashes, reflog,
+interactive rebase) are disabled.
+
  vim:tw=78:ts=8:ft=help:norl:

@@ -399,6 +399,60 @@ do
   vim.cmd("write")
   assert_eq(read_file(right_dir .. "/sub/deleted.txt")[1], "gone", "A file missing on the right is created on write")
   child:close()
+
+  -- jj split picks hunks with apply actions: outside a repository they edit
+  -- the right buffer, one undo step each, and :w saves the result.
+  vim.fn.writefile({ "a", "b", "c", "d", "e", "f", "g" }, left_dir .. "/pick.txt")
+  vim.fn.writefile({ "a", "B", "c", "e", "f", "X", "g" }, right_dir .. "/pick.txt")
+  folder:refresh()
+  child = assert((folder.open_file_diff(folder, folder.rows_by_rel["pick.txt"], { tabpage = folder.tabpage })))
+  vim.api.nvim_set_current_win(child.right_win)
+  local function right_text()
+    return table.concat(vim.api.nvim_buf_get_lines(child.right_buf, 0, -1, false), "|")
+  end
+  assert_eq(#child.view.chunks, 3, "A change, a deletion, and an insertion")
+  for _ = 1, 3 do
+    child:goto_chunk(1)
+    assert_eq((require("diffbandit.session.actions").apply_left(child)), true, "Apply left works without a repository")
+  end
+  assert_eq(right_text(), "a|b|c|d|e|f|g", "Applying every hunk makes the right side match the left")
+  assert_eq(#child.view.chunks, 0, "The diff follows the applied hunks")
+  child:undo_edit_or_action()
+  assert_eq(right_text(), "a|b|c|d|e|f|X|g", "u undoes only the last apply")
+  assert_eq(#child.view.chunks, 1, "The diff follows the undo")
+  local refused, refused_err = require("diffbandit.session.actions").apply_right(child)
+  assert_eq(refused, false, "The read-only left side cannot be changed")
+  assert_eq(refused_err, "the left side is read-only in this diff", "and the reason says so")
+  vim.cmd("write")
+  assert_eq(table.concat(read_file(right_dir .. "/pick.txt"), "|"), "a|b|c|d|e|f|X|g", ":w saves the picked hunks")
+  child:close()
+
+  -- << on a row makes the right entry match the left; u puts it back.
+  vim.fn.mkdir(right_dir .. "/newdir", "p")
+  vim.fn.writefile({ "new" }, right_dir .. "/added.txt")
+  vim.fn.writefile({ "deep" }, right_dir .. "/newdir/inner.txt")
+  vim.fn.writefile({ "a", "CHANGED" }, right_dir .. "/same.txt")
+  folder:refresh()
+  assert_eq(folder.rows_by_rel["added.txt"].status, "right_only", "New file is right-only")
+  assert_eq(folder:take_left(folder.rows_by_rel["added.txt"]), true, "Taking left on a right-only file succeeds")
+  assert_eq(vim.uv.fs_stat(right_dir .. "/added.txt"), nil, "A right-only file is removed")
+  assert_eq(folder.rows_by_rel["added.txt"], nil, "The removed file leaves the listing")
+  assert_eq(folder:take_left(folder.rows_by_rel["newdir"]), true, "Taking left on a right-only directory succeeds")
+  assert_eq(vim.uv.fs_stat(right_dir .. "/newdir"), nil, "A right-only directory is removed")
+  folder:take_left(folder.rows_by_rel["same.txt"])
+  assert_eq(table.concat(read_file(right_dir .. "/same.txt"), "|"), "a|b", "A changed file is reset to the left")
+  vim.fn.delete(right_dir .. "/sub", "rf")
+  folder:refresh()
+  folder:take_left(folder.rows_by_rel["sub"])
+  assert_eq(read_file(right_dir .. "/sub/deleted.txt")[1], "gone", "A left-only directory is restored")
+  folder:undo_take()
+  assert_eq(vim.uv.fs_stat(right_dir .. "/sub"), nil, "Undo removes a restored directory")
+  folder:undo_take()
+  assert_eq(table.concat(read_file(right_dir .. "/same.txt"), "|"), "a|CHANGED", "Undo restores the changed file")
+  folder:undo_take()
+  folder:undo_take()
+  assert_eq(read_file(right_dir .. "/added.txt")[1], "new", "Undo restores a removed file")
+  assert_eq(read_file(right_dir .. "/newdir/inner.txt")[1], "deep", "Undo restores a removed directory")
   folder:close()
 
   local readonly = assert(diffbandit.folder_diff(left_dir, right_dir, {}))
@@ -443,7 +497,7 @@ do
   assert_eq(older.file_queue.log_walk.index, 3, "the walk steps over the empty commit")
   assert_eq(#older.file_queue.entries, 2, "the second commit changes both files")
   assert_eq(older.file_queue_index, 2, "the walk stays on b.txt")
-  assert_eq(vim.api.nvim_win_get_cursor(browser.win)[1], 4, "the log cursor follows the review")
+  assert_eq(vim.api.nvim_win_get_cursor(older.log_dock.win)[1], 4, "the log cursor follows the review")
 
   assert_eq(diffbandit.git_log_step(older, 1), true, "]r reaches the root commit")
   local root_review = state.sessions[vim.api.nvim_get_current_tabpage()]
@@ -460,4 +514,407 @@ do
   plain:close()
   state.unregister_view(browser)
   vim.cmd("tabclose")
+end
+
+-- Docked log: a review opened from the log takes the log's place, docked
+-- along its bottom, and Enter or follow in the dock replaces the review
+-- instead of stacking tabs. q in the dock closes the review and the log.
+do
+  local diffbandit = require("diffbandit")
+  local state = require("diffbandit.state")
+  local repo = make_git_repo()
+  write_repo_file(repo, "a.txt", { "a1" })
+  commit_baseline(repo)
+  for n = 2, 4 do
+    local lines = {}
+    for i = 1, n do
+      lines[i] = "a" .. i
+    end
+    write_repo_file(repo, "a.txt", lines)
+    if n == 3 then
+      write_repo_file(repo, "b.txt", { "b" })
+      git_test_command({ "add", "b.txt" }, repo)
+    end
+    git_test_command({ "commit", "-q", "-am", "commit " .. n }, repo)
+  end
+
+  local function reviews()
+    local count = 0
+    for _, session in pairs(state.sessions) do
+      if session and not session.disposed and session.file_queue and session.file_queue.log_walk then
+        count = count + 1
+      end
+    end
+    return count
+  end
+  local function current_review()
+    return state.sessions[vim.api.nvim_get_current_tabpage()]
+  end
+  local function shows_log(win, browser)
+    return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == browser.buf
+  end
+
+  vim.cmd("tabnew")
+  local home_tab = vim.api.nvim_get_current_tabpage()
+  local browser = assert((diffbandit.git_log({ root = repo })))
+  vim.api.nvim_win_set_cursor(browser.win, { 2, 0 })
+  buffer_keymap_callback(browser.buf, "n", "<CR>")()
+  local review = current_review()
+  assert_eq(review.tabpage ~= home_tab, true, "the review opens in its own tab")
+  assert_eq(shows_log(review.log_dock and review.log_dock.win, browser), true, "the review docks the log")
+  assert_eq(vim.api.nvim_win_get_tabpage(review.log_dock.win), review.tabpage, "the dock is in the review's tab")
+  assert_eq(browser.win, nil, "opening a commit closes the log it came from")
+  assert_eq(#vim.fn.win_findbuf(browser.buf), 1, "the dock is the only log on screen")
+  assert_eq(vim.api.nvim_tabpage_is_valid(home_tab), true, "the tab the log was split into stays")
+  assert_eq(review.panel.commit_win, nil, "the dock's detail pane stands in for the commit box")
+  assert_eq(vim.api.nvim_win_is_valid(review.panel.nav_win), true, "the panel keeps the file tree")
+  assert_eq(require("diffbandit.panel").is_open(review), true, "a file-tree-only panel counts as open")
+  assert_eq(vim.api.nvim_win_get_cursor(review.log_dock.win)[1], 2, "the dock sits on the reviewed commit")
+  assert_eq(vim.api.nvim_get_current_win(), review.log_dock.win, "Enter keeps the cursor on the log row, in the dock")
+
+  local tabs = #vim.api.nvim_list_tabpages()
+  assert_eq(diffbandit.git_log_step(review, 1), true, "]r steps to the older commit")
+  local older = current_review()
+  assert_eq(shows_log(older.log_dock and older.log_dock.win, browser), true, "the next review docks the log too")
+  assert_eq(vim.api.nvim_win_get_cursor(older.log_dock.win)[1], 3, "the dock follows the walk")
+  assert_eq(#vim.api.nvim_list_tabpages(), tabs, "stepping does not stack tabs")
+
+  -- Diff keys work from the dock, and the cursor stays in the log.
+  assert_eq(#older.file_queue.entries, 2, "commit 3 changes two files")
+  vim.api.nvim_set_current_win(older.log_dock.win)
+  local file_before = older.file_queue_index
+  buffer_keymap_callback(browser.buf, "n", "]f")()
+  local refiled = current_review()
+  assert_eq(refiled.file_queue_index ~= file_before, true, "]f in the dock moves the review to the next file")
+  assert_eq(refiled.file_queue.log_walk.index, 2, "]f in the dock stays on the commit")
+  assert_eq(vim.api.nvim_get_current_win(), refiled.log_dock.win, "]f in the dock keeps the cursor in the log")
+  buffer_keymap_callback(browser.buf, "n", "]c")()
+  assert_eq(vim.api.nvim_get_current_win(), refiled.log_dock.win, "]c in the dock keeps the cursor in the log")
+  assert_eq(refiled.current_chunk, 1, "]c in the dock moves the review to the hunk")
+
+  -- The dock's ]c steps from the active hunk, even with the diff cursor
+  -- moved below every hunk (#43).
+  buffer_keymap_callback(browser.buf, "n", "[f")()
+  local back = current_review()
+  assert_eq(back.current_chunk, 0, "[f in the dock opens the previous file at its top")
+  local last_line = #back.view.right
+  assert_eq(last_line > 1, true, "the previous file has lines below its first")
+  vim.api.nvim_set_current_win(back.right_win)
+  vim.api.nvim_win_set_cursor(back.right_win, { last_line, 0 })
+  vim.api.nvim_set_current_win(back.log_dock.win)
+  buffer_keymap_callback(browser.buf, "n", "]c")()
+  assert_eq(back.current_chunk, 1, "]c in the dock ignores where the diff cursor was left")
+  older = back
+
+  -- Enter in the dock replaces the review and keeps focus in the dock.
+  vim.api.nvim_set_current_win(older.log_dock.win)
+  vim.api.nvim_win_set_cursor(older.log_dock.win, { 5, 0 })
+  buffer_keymap_callback(browser.buf, "n", "<CR>")()
+  local oldest = current_review()
+  assert_eq(older.disposed, true, "Enter in the dock replaces the review")
+  assert_eq(oldest.file_queue.log_walk.index, 4, "the dock opens the commit under its cursor")
+  assert_eq(vim.api.nvim_get_current_win(), oldest.log_dock.win, "focus stays in the dock")
+  assert_eq(#vim.api.nvim_list_tabpages(), tabs, "Enter in the dock does not stack tabs")
+  assert_eq(reviews(), 1, "Enter in the dock does not stack reviews")
+  local reused = oldest
+
+  -- The dock can be hidden, and stays hidden as the walk steps.
+  assert_eq(type(buffer_keymap_callback(reused.right_buf, "n", "gzg")), "function", "the diff maps the dock toggle")
+  reused:toggle_log_dock()
+  assert_eq(reused.log_dock, nil, "the toggle hides the dock")
+  vim.wait(50)
+  assert_eq(#vim.fn.win_findbuf(browser.buf), 0, "no log is left on screen")
+  assert_eq(vim.api.nvim_buf_is_valid(browser.buf), true, "the review keeps the hidden log alive")
+  assert_eq(diffbandit.git_log_step(reused, -1), true, "the walk steps without the dock")
+  local undocked = current_review()
+  assert_eq(undocked.log_dock, nil, "a hidden dock stays hidden on the next commit")
+  undocked:toggle_log_dock()
+  assert_eq(shows_log(undocked.log_dock and undocked.log_dock.win, browser), true, "the toggle shows it again")
+  undocked:toggle_log_dock()
+
+  -- L reaches the dock (reopening it); <Tab> and C leave it.
+  vim.api.nvim_set_current_win(undocked.right_win)
+  buffer_keymap_callback(undocked.right_buf, "n", "L")()
+  assert_eq(shows_log(undocked.log_dock and undocked.log_dock.win, browser), true, "L reopens a hidden dock")
+  assert_eq(vim.api.nvim_get_current_win(), undocked.log_dock.win, "L focuses the dock")
+  buffer_keymap_callback(browser.buf, "n", "<Tab>")()
+  assert_eq(vim.api.nvim_get_current_win(), undocked.right_win, "<Tab> in the dock returns to the diff")
+  vim.api.nvim_set_current_win(undocked.log_dock.win)
+  buffer_keymap_callback(browser.buf, "n", "C")()
+  assert_eq(vim.api.nvim_get_current_win(), undocked.panel.nav_win, "C in the dock focuses the commit panel")
+  buffer_keymap_callback(undocked.panel.nav_buf, "n", "L")()
+  assert_eq(vim.api.nvim_get_current_win(), undocked.log_dock.win, "L in the panel focuses the dock")
+
+  -- q in the dock closes the review, and with it the log.
+  vim.api.nvim_set_current_win(undocked.log_dock.win)
+  buffer_keymap_callback(browser.buf, "n", "q")()
+  assert_eq(undocked.disposed, true, "q in the dock closes the review")
+  vim.wait(1000, function() return not vim.api.nvim_buf_is_valid(browser.buf) end)
+  assert_eq(vim.api.nvim_buf_is_valid(browser.buf), false, "the log is wiped once nothing shows or walks it")
+  assert_eq(browser.disposed, true, "the wiped log is disposed")
+  assert_eq(vim.api.nvim_get_current_tabpage(), home_tab, "closing returns to where the log was opened")
+  pcall(vim.cmd, "tabclose")
+
+  -- A log filling its own tab: the review replaces the tab outright.
+  vim.cmd("tabnew")
+  local tabs_before = #vim.api.nvim_list_tabpages()
+  local filled = assert((diffbandit.git_log({ root = repo, fill = true })))
+  local filled_tab = vim.api.nvim_get_current_tabpage()
+  vim.api.nvim_win_set_cursor(filled.win, { 2, 0 })
+  buffer_keymap_callback(filled.buf, "n", "<CR>")()
+  local replacing = current_review()
+  assert_eq(vim.api.nvim_tabpage_is_valid(filled_tab), false, "the log's tab closes")
+  assert_eq(#vim.api.nvim_list_tabpages(), tabs_before, "the review takes the log's place")
+  assert_eq(shows_log(replacing.log_dock and replacing.log_dock.win, filled), true, "the review docks the log")
+  replacing:close()
+  vim.wait(1000, function() return filled.disposed end)
+  assert_eq(filled.disposed, true, "q in the review closes the log too")
+  assert_eq(#vim.api.nvim_list_tabpages(), tabs_before - 1, "nothing is left behind")
+
+  -- The launcher's log fills nvim's only tab, so its review becomes the last
+  -- tab; q must still close it (the launcher then quits).
+  vim.cmd("tabonly")
+  local only_log = assert((diffbandit.git_log({ root = repo, fill = true })))
+  vim.api.nvim_win_set_cursor(only_log.win, { 2, 0 })
+  buffer_keymap_callback(only_log.buf, "n", "<CR>")()
+  local last = current_review()
+  assert_eq(#vim.api.nvim_list_tabpages(), 1, "the review is the only tab")
+  vim.api.nvim_set_current_win(last.right_win)
+  buffer_keymap_callback(last.right_buf, "n", "q")()
+  assert_eq(last.disposed, true, "q closes a review in the last tab")
+  vim.wait(1000, function() return only_log.disposed end)
+  assert_eq(only_log.disposed, true, "and the log with it")
+
+  -- git.log.dock = false keeps the log where it was.
+  local log_settings = state.get_config().git.log
+  log_settings.dock = false
+  vim.cmd("tabnew")
+  local plain_log = assert((diffbandit.git_log({ root = repo })))
+  vim.api.nvim_win_set_cursor(plain_log.win, { 2, 0 })
+  buffer_keymap_callback(plain_log.buf, "n", "<CR>")()
+  local plain_review = current_review()
+  assert_eq(plain_review.log_dock, nil, "no dock when it is off")
+  assert_eq(shows_log(plain_log.win, plain_log), true, "without the dock the log stays open")
+  assert_eq(vim.api.nvim_win_is_valid(plain_review.panel.commit_win), true, "without the dock the commit box stays")
+  plain_review:close()
+  log_settings.dock = true
+  state.unregister_view(plain_log)
+  pcall(vim.cmd, "tabclose")
+
+  -- Moving the dock cursor opens the commit under it (git.log.follow).
+  local log_config = state.get_config().git.log
+  local follow_debounce = log_config.follow_debounce_ms
+  log_config.follow_debounce_ms = 1
+  vim.cmd("tabnew")
+  local follower = assert((diffbandit.git_log({ root = repo })))
+  vim.api.nvim_win_set_cursor(follower.win, { 2, 0 })
+  buffer_keymap_callback(follower.buf, "n", "<CR>")()
+  local first = current_review()
+  vim.api.nvim_win_set_cursor(first.log_dock.win, { 3, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = follower.buf })
+  vim.wait(1000, function() return first.disposed end)
+  local followed = current_review()
+  assert_eq(followed.file_queue.log_walk.index, 2, "follow opens the commit under the dock cursor")
+  assert_eq(vim.api.nvim_get_current_win(), followed.log_dock.win, "follow keeps focus in the dock")
+  log_config.follow_debounce_ms = follow_debounce
+  followed:close()
+  state.unregister_view(follower)
+  pcall(vim.cmd, "tabclose")
+end
+
+-- The commit panel marks the file open in the diff, follows it as the review
+-- moves between files, and entering the panel lands the cursor on it.
+do
+  local diffbandit = require("diffbandit")
+  local state = require("diffbandit.state")
+  local repo = make_git_repo()
+  for _, name in ipairs({ "a.txt", "b.txt", "c.txt" }) do
+    write_repo_file(repo, name, { name })
+  end
+  commit_baseline(repo)
+  for _, name in ipairs({ "a.txt", "b.txt", "c.txt" }) do
+    write_repo_file(repo, name, { name, "more" })
+  end
+  git_test_command({ "commit", "-q", "-am", "three files" }, repo)
+
+  local review = assert((diffbandit.git_commit("HEAD", { root = repo })))
+  local panel = review.panel
+  local ns = vim.api.nvim_get_namespaces()["DiffBanditPanelCurrent"]
+  local function marked_rows()
+    local rows = {}
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(panel.nav_buf, ns, 0, -1, {})) do
+      rows[#rows + 1] = mark[2] + 1
+    end
+    return rows
+  end
+  local function row_of(index)
+    for row, model in ipairs(panel.rows) do
+      if model.type == "file" and model.index == index then
+        return row
+      end
+    end
+  end
+  local function nav_row()
+    return vim.api.nvim_win_get_cursor(panel.nav_win)[1]
+  end
+
+  assert_eq(table.concat(marked_rows(), ","), tostring(row_of(1)), "the open file is marked")
+  assert_eq(nav_row(), row_of(1), "the panel cursor starts on the open file")
+
+  vim.api.nvim_set_current_win(review.right_win)
+  review:goto_next_file()
+  assert_eq(review.file_queue_index, 2, "]f opens the next file")
+  assert_eq(table.concat(marked_rows(), ","), tostring(row_of(2)), "the mark follows the open file")
+  assert_eq(nav_row(), row_of(2), "the panel cursor follows the open file")
+
+  -- Browsing the panel without opening a file, then leaving and coming back
+  -- after the diff moved on, lands on the open file.
+  vim.api.nvim_set_current_win(panel.nav_win)
+  vim.api.nvim_win_set_cursor(panel.nav_win, { 1, 0 })
+  vim.api.nvim_set_current_win(review.right_win)
+  review:goto_next_file()
+  assert_eq(review.file_queue_index, 3, "]f opens the last file")
+  vim.api.nvim_set_current_win(panel.nav_win)
+  assert_eq(nav_row(), row_of(3), "entering the panel puts the cursor on the open file")
+  assert_eq(table.concat(marked_rows(), ","), tostring(row_of(3)), "only the open file is marked")
+  review:close()
+end
+
+-- Log rows: compact ages, refs, and change counts that load after the list.
+do
+  local log_view = require("diffbandit.util.log_view")
+  assert_eq(log_view.age(1000, 1030), "now", "under a minute is now")
+  assert_eq(log_view.age(0, 47 * 60), "47m", "minutes")
+  assert_eq(log_view.age(0, 3 * 3600), "3h", "hours")
+  assert_eq(log_view.age(0, 4 * 86400), "4d", "days")
+  assert_eq(log_view.age(0, 21 * 86400), "3w", "weeks")
+  assert_eq(log_view.age(0, 90 * 86400), "3mo", "months")
+  assert_eq(log_view.age(0, 800 * 86400), "2y", "years")
+end
+
+-- The detail pane follows the log cursor and opens a review on a file.
+do
+  local diffbandit = require("diffbandit")
+  local state = require("diffbandit.state")
+  local repo = make_git_repo()
+  write_repo_file(repo, "a.txt", { "a1" })
+  commit_baseline(repo)
+  write_repo_file(repo, "a.txt", { "a1", "a2", "a3" })
+  write_repo_file(repo, "b.txt", { "b1" })
+  git_test_command({ "add", "-A" }, repo)
+  git_test_command({ "commit", "-q", "-m", "grow a", "-m", "with a body line" }, repo)
+  git_test_command({ "commit", "-q", "--allow-empty", "-m", "nothing" }, repo)
+  git_test_command({ "update-ref", "refs/tags/v1", "HEAD" }, repo)
+
+  vim.cmd("tabnew")
+  local browser = assert((diffbandit.git_log({ root = repo })))
+  assert_eq(browser.commits[1].refs[1]:match("^HEAD") ~= nil, true, "the newest commit carries HEAD")
+  assert_eq(vim.tbl_contains(browser.commits[1].refs, "tag: v1"), true, "tags are listed")
+  vim.wait(5000, function() return not browser.stats_loading end)
+  assert_eq(vim.deep_equal(browser.stats[browser.commits[2].hash], { files = 2, added = 3, removed = 0 }), true,
+    "stats count files and lines")
+  assert_eq(browser.stats[browser.commits[1].hash].files, 0, "an empty commit changes nothing")
+  local row = vim.api.nvim_buf_get_lines(browser.buf, 2, 3, false)[1]
+  assert_eq(row:find("+3 -0", 1, true) ~= nil, true, "the row shows the counts")
+  assert_eq(row:find("grow a", 1, true) ~= nil, true, "the row shows the subject")
+
+  -- 80 columns is under details_min_columns, so the pane starts closed.
+  assert_eq(browser.details_win, nil, "a narrow log opens without the pane")
+  buffer_keymap_callback(browser.buf, "n", "p")()
+  assert_eq(vim.api.nvim_win_is_valid(browser.details_win), true, "p opens the pane")
+  buffer_keymap_callback(browser.buf, "n", "p")()
+  assert_eq(browser.details_win, nil, "p closes the pane")
+  buffer_keymap_callback(browser.buf, "n", "p")()
+  vim.api.nvim_win_set_cursor(browser.win, { 3, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = browser.buf })
+  local hash = browser.commits[2].hash
+  vim.wait(5000, function()
+    return browser.details_cache[hash] ~= nil and browser.details_hash == hash
+  end)
+  local lines = vim.api.nvim_buf_get_lines(browser.details_buf, 0, -1, false)
+  assert_eq(lines[1], hash, "the pane leads with the full hash")
+  assert_eq(vim.tbl_contains(lines, "with a body line"), true, "the pane shows the message body")
+  assert_eq(vim.tbl_contains(lines, "2 files changed  +3 -0"), true, "the pane sums the changes")
+  local b_row
+  for line, file in pairs(browser.details_file_rows) do
+    if file.path == "b.txt" then
+      b_row = line
+    end
+  end
+  assert_eq(lines[b_row]:match("^A") ~= nil, true, "added files are marked A")
+
+  vim.api.nvim_set_current_win(browser.details_win)
+  vim.api.nvim_win_set_cursor(browser.details_win, { b_row, 0 })
+  buffer_keymap_callback(browser.details_buf, "n", "<CR>")()
+  local review = state.sessions[vim.api.nvim_get_current_tabpage()]
+  assert_eq(review.file_queue.entries[review.file_queue_index].path, "b.txt", "Enter on a file opens the review there")
+  assert_eq(review.file_queue.log_walk.index, 2, "the review can still walk the log")
+  review:close()
+  vim.wait(1000, function() return browser.disposed end)
+  assert_eq(browser.disposed, true, "closing the review closes the log it replaced")
+
+  -- A file history's pane lists only the files its review would open.
+  local scoped
+  require("diffbandit.git").commit_details_async(repo, hash, { "b.txt" }, function(details)
+    scoped = details
+  end)
+  vim.wait(5000, function() return scoped ~= nil end)
+  assert_eq(#scoped.files, 1, "pathspecs limit the pane's files")
+  assert_eq(scoped.files[1].path, "b.txt", "the pane keeps the matching file")
+  state.unregister_view(browser)
+  vim.cmd("tabclose")
+end
+
+do
+  -- Opening a view's tab wipes the empty buffer :tabnew made, and only that
+  -- buffer: one an autocmd put in the new tab survives.
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir .. "/L", "p")
+  vim.fn.mkdir(dir .. "/R", "p")
+  vim.fn.writefile({ "one", "left" }, dir .. "/L/x.txt")
+  vim.fn.writefile({ "one", "right" }, dir .. "/R/x.txt")
+  vim.fn.writefile({ "one", "base" }, dir .. "/base")
+  local function unnamed_count()
+    local count = 0
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_get_name(buf) == "" and vim.bo[buf].buftype == "" then
+        count = count + 1
+      end
+    end
+    return count
+  end
+  local db = require("diffbandit")
+  local before = unnamed_count()
+
+  local file_session = assert((db.files(dir .. "/L/x.txt", dir .. "/R/x.txt")))
+  assert_eq(unnamed_count(), before, "File diff wipes the empty buffer of its tab")
+  file_session:close()
+
+  local folder_session = assert((db.folder_diff(dir .. "/L", dir .. "/R")))
+  assert_eq(unnamed_count(), before, "Folder diff wipes the empty buffer of its tab")
+  folder_session:close()
+
+  local merge_session = assert((db.merge_files({
+    base = dir .. "/base",
+    left = dir .. "/L/x.txt",
+    right = dir .. "/R/x.txt",
+    output = dir .. "/output",
+  })))
+  assert_eq(unnamed_count(), before, "Merge wipes the empty buffer of its tab")
+  merge_session:close()
+
+  local keep = vim.fn.bufadd(dir .. "/base")
+  vim.fn.bufload(keep)
+  local group = vim.api.nvim_create_augroup("diffbandit_spec_open_tab", {})
+  vim.api.nvim_create_autocmd("TabNewEntered", {
+    group = group,
+    callback = function()
+      vim.api.nvim_set_current_buf(keep)
+    end,
+  })
+  local guarded = assert((db.files(dir .. "/L/x.txt", dir .. "/R/x.txt")))
+  vim.api.nvim_del_augroup_by_id(group)
+  assert_eq(vim.api.nvim_buf_is_valid(keep), true, "A buffer an autocmd put in the new tab is not wiped")
+  guarded:close()
+  vim.api.nvim_buf_delete(keep, { force = true })
 end

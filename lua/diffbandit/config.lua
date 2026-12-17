@@ -1,6 +1,8 @@
 local M = {}
 
 local defaults = {
+  -- Warn once per session when invoking deprecated :DiffBandit* commands.
+  deprecation_warnings = true,
   diff = {
     ignore_whitespace = false,
   },
@@ -16,6 +18,13 @@ local defaults = {
     cell_wedges = false,
     right_number_padding = 2,
     scroll_debounce_ms = 16,
+    -- Scrolling one source pane scrolls the other through the diff: together
+    -- across unchanged text, holding at the origin of an added or deleted
+    -- block. false scrolls each pane on its own.
+    scroll_lock = true,
+    -- Scrolling one source pane sideways (zl, zh, the cursor past the edge)
+    -- shows the same columns in the other. false scrolls each on its own.
+    horizontal_scroll_lock = true,
     -- Full re-diff after editable right-pane edits (separate from scroll).
     edit_refresh_debounce_ms = 150,
     -- Wall-clock budget for the connector rail solver per repaint; on expiry
@@ -115,15 +124,48 @@ local defaults = {
     jump_context = 0,
     align_strategy = "change_top",
     initial_focus = "right",
+    -- Hunk jumps in the diff view and from the commit panel. They step from
+    -- the cursor once it has moved off the last hunk jumped to.
+    hunk_keys = {
+      next = "]c",
+      prev = "[c",
+    },
+    -- In a multi-file review, a hunk jump past the last (first) hunk only
+    -- notifies, and a second jump opens the next (previous) changed file.
+    -- Set to false to open it on the first jump.
+    confirm_file_boundary = true,
     document_keys = {
       top = "[d",
       bottom = "]d",
     },
     snap_key = "]s",
+    -- Close key shared across DiffBandit views (diff, log, branches, stashes,
+    -- reflog, ops, rebase, PR browser, and popups) and default for panel,
+    -- folder, and merge views unless overridden via their own `keys.close`.
+    -- Set to false or "" to disable.
     close_key = "q",
     help_key = "g?",
+    -- Open the file in a new tab: from the diff at the cursor line, from the
+    -- commit panel at the active hunk. A review opens the working-tree file.
+    open_file_key = "gf",
+    open_file_cmd = "tabedit",
     prompt_message = "Reached final change in this diff. Open next file with changes?",
     on_request_next_file = nil,
+  },
+  vcs = {
+    -- "auto": detects .jj (when jj is installed), .hg (when hg is installed),
+    -- or git. "git" / "jj" / "hg" force a backend.
+    prefer = "auto",
+  },
+  jj = {
+    -- Initial review mode in jj repos: "unstaged" (@- -> @, like `jj diff`)
+    -- or "all" (@-- -> @, with stage indicators for hunks already in @-).
+    default_mode = "unstaged",
+  },
+  fugitive = {
+    -- Open DiffBandit from vim-fugitive's own commands. true enables every flow;
+    -- a table picks: { mergetool = true, difftool = true, dd = true }.
+    auto_open = false,
   },
   git = {
     default_mode = "all",
@@ -141,6 +183,42 @@ local defaults = {
     log_keys = {
       next = "]r", -- older (down the log)
       prev = "[r", -- newer (up the log)
+      -- Show or hide the log docked along the bottom of the review.
+      toggle_dock = "gzg",
+      -- From the diff or the commit panel, focus the docked log.
+      focus_dock = "L",
+    },
+    -- The log browser (:DiffBanditGitLog).
+    log = {
+      -- A pane beside the log showing the commit under the cursor: full
+      -- message, author/committer, refs, and its files with line counts.
+      details = true,
+      -- Fraction of the log window the detail pane takes.
+      details_width = 0.4,
+      -- Narrower log windows open without the pane (toggle it with the key).
+      details_min_columns = 100,
+      -- A review opened from the log takes its place, docking the log along
+      -- its bottom so you can browse commits beside the diff (gzg hides it).
+      dock = true,
+      dock_height = 12,
+      -- Moving the cursor in the dock opens the commit under it.
+      follow = true,
+      follow_debounce_ms = 150,
+      keys = {
+        toggle_details = "p",
+        refresh = "R",
+        toggle_all = "a",
+        filter = "/",
+        cherry_pick = "y",
+        revert = "v",
+        reset = "X",
+        interactive_rebase = "i",
+        open_branches = "B",
+        open_stashes = "S",
+        -- In a review's dock: back to the diff, or to the commit panel.
+        focus_diff = "<Tab>",
+        focus_panel = "C",
+      },
     },
     panel = {
       width = 42,
@@ -149,6 +227,12 @@ local defaults = {
       preview_debounce_ms = 50,
       focus_on_open = "panel",
       icons = "auto",
+      -- "list" (flat, with parent folder hint) or "tree" (nested folders).
+      view = "list",
+      tree = {
+        indent = 2,
+        icons = { open = "▾", closed = "▸" },
+      },
       staged_indicator = {
         unstaged = "□",
         partial = "◧",
@@ -161,9 +245,20 @@ local defaults = {
         focus_commit = "cc",
         file_actions = "a",
         toggle_amend = "<Space>",
+        toggle_view = "t",
+        toggle_dir = "za",
         refresh = "R",
         toggle_panel = "gzp",
         close = "q",
+        -- Scroll the previewed diff half a page without leaving the panel
+        -- (a count scrolls that many half pages). The scroll lock moves the
+        -- other pane.
+        scroll_diff_down = "J",
+        scroll_diff_up = "K",
+        open_log = "L",
+        open_branches = "B",
+        open_stashes = "S",
+        stash_push = "Z",
       },
     },
   },
@@ -196,6 +291,9 @@ local defaults = {
       refresh = "R",
       filter = "s",
       close = "q",
+      -- Only mapped when the right folder is editable (`diffbandit edit`).
+      take_left = "<<",
+      undo = "u",
     },
   },
   actions = {
@@ -203,6 +301,10 @@ local defaults = {
       toggle_stage = "<Space>",
       apply_left = ">>",
       apply_right = "<<",
+      -- Editable diffs (jj split / squash -i): keep only the hunk under the
+      -- cursor by taking the other side for every other hunk.
+      apply_left_others = "g>",
+      apply_right_others = "g<",
       undo = "u",
     },
     staged_indicator = {
@@ -213,6 +315,10 @@ local defaults = {
   merge = {
     result_initial_content = "base",
     auto_apply_non_conflicting = false,
+    auto_resolve_simple = false,
+    simple_resolve = {
+      ignore_whitespace = true,
+    },
     resolve_on_write = true,
     line_endings = {
       warn = true,
@@ -224,6 +330,8 @@ local defaults = {
       accept_remote = "<<",
       accept_both = "gb",
       apply_non_conflicting = "gA",
+      resolve_simple = "gs",
+      resolve_all_simple = "gS",
       focus_panel = "C",
       snap = "]s",
       toggle_panel = "gzp",
@@ -249,11 +357,41 @@ function M.section(cfg, ...)
   return node or {}
 end
 
+-- Resolve a view's close key. An explicit view-level override wins (including
+-- `false` or `""` to leave it unmapped); otherwise fall back to
+-- `navigation.close_key` (defaulting to "q" only when cfg omits navigation).
+function M.close_key(cfg, override)
+  if override ~= nil then
+    return (override and override ~= "") and override or nil
+  end
+  local nav = M.section(cfg, "navigation")
+  if nav.close_key == nil then
+    return defaults.navigation.close_key
+  end
+  return (nav.close_key and nav.close_key ~= "") and nav.close_key or nil
+end
+
 function M.apply(user)
   if not user then
     return M.defaults()
   end
-  return vim.tbl_deep_extend("force", M.defaults(), user)
+  local merged = vim.tbl_deep_extend("force", M.defaults(), user)
+  -- When the caller customizes `navigation.close_key`, propagate it to
+  -- per-view `keys.close` defaults unless the caller explicitly set one.
+  local user_nav = type(user.navigation) == "table" and user.navigation or nil
+  if user_nav and user_nav.close_key ~= nil then
+    local close_key = user_nav.close_key
+    if M.section(user, "git", "panel", "keys").close == nil then
+      merged.git.panel.keys.close = close_key
+    end
+    if M.section(user, "folder", "keys").close == nil then
+      merged.folder.keys.close = close_key
+    end
+    if M.section(user, "merge", "keys").close == nil then
+      merged.merge.keys.close = close_key
+    end
+  end
+  return merged
 end
 
 return M

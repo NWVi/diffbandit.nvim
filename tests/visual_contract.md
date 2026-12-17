@@ -1,11 +1,13 @@
 # DiffBandit Visual Contract
 
-This contract records the IntelliJ-inspired behavior that the focused specs and integration tests should preserve. Future specs should describe both the semantic diff and the terminal rendering details that make the visual mapping readable.
+This contract records the IntelliJ-inspired behavior that the integration tests (`tests/helpers/verify.lua`) preserve. Where this document and the working software disagree, treat the software as correct and update this document.
 
 ## Shared Principles
 
 - Line numbers always represent real line numbers from their side of the diff. Alignment gaps are communicated by connector geometry, not by inserting filler text into source buffers.
 - The gutter is split into three visual-only panes: left line numbers, connector core, and right line numbers. Source-number panes scroll with their owner source buffers; the connector core owns only route lines, underlines, and connector backgrounds.
+- Each number pane is exactly one blank cell, the widest line number in its document (merge: across all three documents), and one blank cell. Numbers align away from the connector, toward their document, so a shorter number leaves its spare cells beside the triangle/wedge column. The blank cell facing the connector is the triangle/wedge column.
+- The number panes and the connector core read as one gutter: the window separators between them are invisible. With the cell renderer, a one-column bridge over each of them continues the core's edge cell (bands, underlines, active tint), so an underline or band meets the triangle or wedge with no blank cell in between. Rail glyphs stay inside the core. The separators between each document and its number pane stay visible on plain rows; a bridge over each takes the band color where the number pane's outer cell is banded and underlines the separator glyph on insertion rows, so a band runs unbroken from one document through the gutter to the other.
 - Connector shapes tell where a change originates and where it expands. Underlines mark the origin row, vertical bars carry distant paths, and triangle glyphs create the transition into the affected region.
 - Triangle cells are transition cells. The affected background starts after the triangle for additions, and deletion gutter fill stops before the triangle so the glyph remains visually distinct.
 - Triangle and wedge glyphs must be rendered in the relevant line-number pane and edge-docked to the connector side they connect with. They should not float in the middle of the connector core; middle-gutter space is reserved for rails, underlines, and lane separation.
@@ -77,22 +79,11 @@ shared center result buffer. Both pairs treat the result as their "new" side.
 
 Scroll behavior uses the compact visual row model shared by the connector, not raw original line numbers or native Neovim `scrollbind`:
 
-- Scrolling the left or right content pane scrolls only that content pane and its corresponding line-number pane. The opposite content/number pair remains independent.
+- Scrolling the left or right content pane scrolls its corresponding line-number pane. With the scroll lock on (the default) the opposite pair follows through the diff, holding at an added or deleted block's origin; with it off, the opposite pair remains independent.
+- Scrolling a content pane sideways (`zl`, `zh`, or the cursor running past the edge) scrolls the other pane to the same columns when the horizontal scroll lock is on (the default). If the other pane's cursor line is too short to reach those columns, its cursor moves to the nearest visible line that is long enough. A pane with `'wrap'` never scrolls sideways.
 - The connector pane is visual-only and non-interactive; it follows explicit navigation and viewport projection rather than user focus.
-- DiffBandit windows must disable native `scrollbind`, `cursorbind`, folds, and inherited scroll offsets that would fight custom synchronization.
+- DiffBandit's helper windows (number, connector, overview, header) must keep native `scrollbind` and `cursorbind` off, even after `:windo set scrollbind`; folds and inherited scroll offsets must not fight custom synchronization. Content panes keep a user's `scrollbind`.
 - Triangles and wedges are connection glyphs, not viewport-edge markers. They appear only when their real underline/origin/destination connection row is visible or immediately adjacent.
 - Scrolled-through middle rows show rails/background continuity without synthetic triangles or wedges at the viewport boundary.
 - Scroll clipping must not change the transition-cell rules: add background starts after the add transition cell, delete background stops before the delete transition cell, and unrelated gutter regions must still not touch.
 - Routes keep right-docked wedges only on their real connection rows; adds hide their wedge when the origin scrolls offscreen.
-
-## Future Spec Checklist
-
-Every new visual spec should include:
-
-- The input files and the semantic diff being exercised.
-- Expected pane backgrounds for context, add, delete, change, and word-level emphasis.
-- Expected connector glyphs, their display rows, and whether each glyph is a transition cell or a filled cell.
-- Expected connector approach direction for triangle glyphs, including whether the glyph should flip for from-above, from-below, or scroll-clipped paths.
-- Origin underline rows and whether they must reach a pane or gutter edge.
-- Lane assignment expectations when multiple paths overlap.
-- ANSI integration checks for background starts/stops, underline spans, and token-level color splits.

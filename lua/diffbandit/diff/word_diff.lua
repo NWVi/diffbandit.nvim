@@ -18,6 +18,9 @@ local myers = require("diffbandit.diff.myers_lcs")
 
 local M = {}
 
+local str_byte = string.byte
+local str_sub = string.sub
+
 -- TrimUtil.isPunctuation: ASCII punctuation minus '_'.
 local function is_punctuation(b)
   if b == 95 then
@@ -31,6 +34,20 @@ end
 
 local function is_space_byte(b)
   return b == 32 or b == 9 or b == 10 or b == 13
+end
+
+-- 0 = word part, 1 = non-newline whitespace, 2 = punctuation, 3 = newline ('\n').
+local ASCII_CLASS = {}
+for b = 0, 127 do
+  if b == 10 then
+    ASCII_CLASS[b] = 3
+  elseif is_space_byte(b) then
+    ASCII_CLASS[b] = 1
+  elseif is_punctuation(b) then
+    ASCII_CLASS[b] = 2
+  else
+    ASCII_CLASS[b] = 0
+  end
 end
 
 -- TrimUtil.isContinuousScript, approximated over codepoint ranges: scripts
@@ -75,30 +92,42 @@ function M.tokenize(text)
   local word_start = nil -- 0-based
 
   while i <= len do
-    local cp, width = codepoint_at(text, i)
-    local is_alpha = not (cp < 128 and (is_space_byte(cp) or is_punctuation(cp)))
-    local is_word_part = is_alpha and not is_continuous_script(cp)
-
-    if is_word_part then
-      if not word_start then
-        word_start = i - 1
+    local b = str_byte(text, i)
+    if b < 128 then
+      local cls = ASCII_CLASS[b]
+      if cls == 0 then
+        if not word_start then
+          word_start = i - 1
+        end
+      else
+        if word_start then
+          chunks[#chunks + 1] = { s = word_start, e = i - 1, newline = false, key = str_sub(text, word_start + 1, i - 1) }
+          word_start = nil
+        end
+        if cls == 3 then
+          chunks[#chunks + 1] = { s = i - 1, e = i, newline = true, key = "\n" }
+        end
       end
+      i = i + 1
     else
-      if word_start then
-        chunks[#chunks + 1] = { s = word_start, e = i - 1, newline = false, key = text:sub(word_start + 1, i - 1) }
-        word_start = nil
-      end
-      if is_alpha then
+      local cp, width = codepoint_at(text, i)
+      if not is_continuous_script(cp) then
+        if not word_start then
+          word_start = i - 1
+        end
+      else
+        if word_start then
+          chunks[#chunks + 1] = { s = word_start, e = i - 1, newline = false, key = str_sub(text, word_start + 1, i - 1) }
+          word_start = nil
+        end
         -- continuous script: one word per character
-        chunks[#chunks + 1] = { s = i - 1, e = i - 1 + width, newline = false, key = text:sub(i, i + width - 1) }
-      elseif cp == 10 then
-        chunks[#chunks + 1] = { s = i - 1, e = i, newline = true, key = "\n" }
+        chunks[#chunks + 1] = { s = i - 1, e = i - 1 + width, newline = false, key = str_sub(text, i, i + width - 1) }
       end
+      i = i + width
     end
-    i = i + width
   end
   if word_start then
-    chunks[#chunks + 1] = { s = word_start, e = len, newline = false, key = text:sub(word_start + 1, len) }
+    chunks[#chunks + 1] = { s = word_start, e = len, newline = false, key = str_sub(text, word_start + 1, len) }
   end
   return chunks
 end
@@ -401,54 +430,80 @@ end
 
 -- Monotonic matched-region collector (DiffIterableUtil.ChangeBuilder):
 -- everything between marked-equal regions becomes a change.
+local ChangeBuilder = {}
+ChangeBuilder.__index = ChangeBuilder
+
+function ChangeBuilder:mark_equal(s1, s2, e1, e2)
+  if s1 == e1 and s2 == e2 then
+    return
+  end
+  if self.index1 ~= s1 or self.index2 ~= s2 then
+    local changes = self.changes
+    changes[#changes + 1] = { start1 = self.index1, end1 = s1, start2 = self.index2, end2 = s2 }
+  end
+  self.index1, self.index2 = e1, e2
+end
+
+function ChangeBuilder:finish()
+  if self.index1 ~= self.n1 or self.index2 ~= self.n2 then
+    local changes = self.changes
+    changes[#changes + 1] = { start1 = self.index1, end1 = self.n1, start2 = self.index2, end2 = self.n2 }
+  end
+  return self.changes
+end
+
 local function new_change_builder(n1, n2)
-  local b = { index1 = 0, index2 = 0, changes = {} }
-  function b.mark_equal(s1, s2, e1, e2)
-    if s1 == e1 and s2 == e2 then
-      return
+  return setmetatable({ index1 = 0, index2 = 0, n1 = n1, n2 = n2, changes = {} }, ChangeBuilder)
+end
+
+local function extract_punctuation(text)
+  local chars, offsets
+  local count = 0
+  for i = 1, #text do
+    local byte = str_byte(text, i)
+    if ASCII_CLASS[byte] == 2 then
+      if count == 0 then
+        chars, offsets = {}, {}
+      end
+      count = count + 1
+      chars[count] = byte
+      offsets[count] = i - 1
     end
-    if b.index1 ~= s1 or b.index2 ~= s2 then
-      b.changes[#b.changes + 1] = { start1 = b.index1, end1 = s1, start2 = b.index2, end2 = s2 }
-    end
-    b.index1, b.index2 = e1, e2
   end
-  function b.finish()
-    if b.index1 ~= n1 or b.index2 ~= n2 then
-      b.changes[#b.changes + 1] = { start1 = b.index1, end1 = n1, start2 = b.index2, end2 = n2 }
-    end
-    return b.changes
-  end
-  return b
+  return chars, offsets, count
 end
 
 -- ByCharRt.comparePunctuation: match punctuation chars between two texts;
 -- returns the matched (unchanged) char ranges.
 local function compare_punctuation(text1, text2)
-  local function punctuation_chars(text)
-    local chars, offsets = {}, {}
-    for i = 1, #text do
-      local byte = text:byte(i)
-      if is_punctuation(byte) then
-        chars[#chars + 1] = string.char(byte)
-        offsets[#offsets + 1] = i - 1
-      end
-    end
-    return chars, offsets
+  local len1, len2 = #text1, #text2
+  if len1 == 0 or len2 == 0 then
+    return {}
   end
 
-  local chars1, offsets1 = punctuation_chars(text1)
-  local chars2, offsets2 = punctuation_chars(text2)
-  local unchanged = unchanged_from_changes(myers.diff(chars1, chars2), #chars1, #chars2)
+  local chars1, offsets1, n1 = extract_punctuation(text1)
+  if n1 == 0 then
+    return {}
+  end
+  local chars2, offsets2, n2 = extract_punctuation(text2)
+  if n2 == 0 then
+    return {}
+  end
 
-  local builder = new_change_builder(#text1, #text2)
+  local unchanged = unchanged_from_changes(myers.diff(chars1, chars2), n1, n2)
+  if #unchanged == 0 then
+    return {}
+  end
+
+  local builder = new_change_builder(len1, len2)
   for _, range in ipairs(unchanged) do
     for i = 0, (range.end1 - range.start1) - 1 do
       local o1 = offsets1[range.start1 + i + 1]
       local o2 = offsets2[range.start2 + i + 1]
-      builder.mark_equal(o1, o2, o1 + 1, o2 + 1)
+      builder:mark_equal(o1, o2, o1 + 1, o2 + 1)
     end
   end
-  return unchanged_from_changes(builder.finish(), #text1, #text2)
+  return unchanged_from_changes(builder:finish(), len1, len2)
 end
 
 -- ByWordRt.AdjustmentPunctuationMatcher: given matched words, build the
@@ -475,7 +530,7 @@ local function match_adjustment_delimiters(text1, text2, words1, words2, unchang
     end
     local matched = compare_punctuation(text1:sub(s1 + 1, e1), text2:sub(s2 + 1, e2))
     for _, ch in ipairs(matched) do
-      builder.mark_equal(s1 + ch.start1, s2 + ch.start2, s1 + ch.end1, s2 + ch.end2)
+      builder:mark_equal(s1 + ch.start1, s2 + ch.start2, s1 + ch.end1, s2 + ch.end2)
     end
   end
 
@@ -499,9 +554,9 @@ local function match_adjustment_delimiters(text1, text2, words1, words2, unchang
       for _, p in ipairs(pieces) do
         local os1, oe1, os2, oe2, other_base = p[1], p[2], p[3], p[4], p[5]
         if mirrored then
-          builder.mark_equal(other_base + os2, one_start + os1, other_base + oe2, one_start + oe1)
+          builder:mark_equal(other_base + os2, one_start + os1, other_base + oe2, one_start + oe1)
         else
-          builder.mark_equal(one_start + os1, other_base + os2, one_start + oe1, other_base + oe2)
+          builder:mark_equal(one_start + os1, other_base + os2, one_start + oe1, other_base + oe2)
         end
       end
     end
@@ -555,14 +610,14 @@ local function match_adjustment_delimiters(text1, text2, words1, words2, unchang
       local index1 = range.start1 + i
       local index2 = range.start2 + i
       match_backward(index1, index2)
-      builder.mark_equal(start_offset(words1, index1), start_offset(words2, index2),
+      builder:mark_equal(start_offset(words1, index1), start_offset(words2, index2),
         end_offset(words1, index1), end_offset(words2, index2))
       match_forward(index1, index2)
     end
   end
   match_backward(n1, n2)
 
-  return builder.finish()
+  return builder:finish()
 end
 
 -- ByWordRt.DefaultCorrector: trim whitespace-only edges from each change
@@ -616,6 +671,172 @@ function M.inner_fragments(text1, text2)
 
   local changes = match_adjustment_delimiters(text1, text2, words1, words2, unchanged)
   return default_corrector(changes, text1, text2)
+end
+
+-- TrimUtil's isSpaceEnterOrTab, used by the whitespace correctors.
+local function is_space_enter_tab(text, i) -- 0-based
+  local b = text:byte(i + 1)
+  return b == 32 or b == 10 or b == 9
+end
+
+local function strip_whitespace(s)
+  return (s:gsub("%s+", ""))
+end
+
+-- One side of the three-way comparison: word-match base against `side`,
+-- slide and punctuation-match as the two-way path does, and return the
+-- matched (unchanged) char ranges; start1/end1 index base, start2/end2 side.
+local function unchanged_chars(base_text, side_text, base_words, side_words)
+  local keys1, keys2 = {}, {}
+  for i, w in ipairs(base_words) do
+    keys1[i] = w.key
+  end
+  for i, w in ipairs(side_words) do
+    keys2[i] = w.key
+  end
+  local unchanged = unchanged_from_changes(myers.diff(keys1, keys2), #base_words, #side_words)
+  unchanged = optimize_word_chunks(base_text, side_text, base_words, side_words, unchanged)
+  local changes = match_adjustment_delimiters(base_text, side_text, base_words, side_words, unchanged)
+  return unchanged_from_changes(changes, #base_text, #side_text)
+end
+
+-- ComparisonMergeUtil.FairMergeBuilder: walk both sides' matched ranges
+-- (base-indexed) together; whatever all three texts do not share becomes a
+-- merge range. Ranges use 1 = left, 2 = base, 3 = right.
+local function build_merge_ranges(unchanged1, unchanged2, len1, len2, len3)
+  local ranges = {}
+  local index1, index2, index3 = 0, 0, 0
+  local function add_change(s1, s2, s3, e1, e2, e3)
+    if s1 == e1 and s2 == e2 and s3 == e3 then
+      return
+    end
+    ranges[#ranges + 1] = { start1 = s1, end1 = e1, start2 = s2, end2 = e2, start3 = s3, end3 = e3 }
+  end
+  local a, b = 1, 1
+  while a <= #unchanged1 and b <= #unchanged2 do
+    local r1, r2 = unchanged1[a], unchanged2[b]
+    if r1.end1 <= r2.start1 then
+      a = a + 1
+    elseif r2.end1 <= r1.start1 then
+      b = b + 1
+    else
+      local start_base = math.max(r1.start1, r2.start1)
+      local end_base = math.min(r1.end1, r2.end1)
+      local count = end_base - start_base
+      local start_left = r1.start2 + (start_base - r1.start1)
+      local start_right = r2.start2 + (start_base - r2.start1)
+      add_change(index1, index2, index3, start_left, start_base, start_right)
+      index1, index2, index3 = start_left + count, end_base, start_right + count
+      if r1.end1 <= r2.end1 then
+        a = a + 1
+      else
+        b = b + 1
+      end
+    end
+  end
+  add_change(index1, index2, index3, len1, len2, len3)
+  return ranges
+end
+
+-- TrimUtil.expandIgnoredForward/Backward over three texts: count leading
+-- (or trailing) whitespace chars equal on all three sides.
+local function expand_ws_forward(t1, t2, t3, s1, s2, s3, e1, e2, e3)
+  local n = 0
+  while s1 + n < e1 and s2 + n < e2 and s3 + n < e3 do
+    local c = t1:byte(s1 + n + 1)
+    if c ~= t2:byte(s2 + n + 1) or c ~= t3:byte(s3 + n + 1) or not is_space_enter_tab(t1, s1 + n) then
+      break
+    end
+    n = n + 1
+  end
+  return n
+end
+
+local function expand_ws_backward(t1, t2, t3, s1, s2, s3, e1, e2, e3)
+  local n = 0
+  while s1 < e1 - n and s2 < e2 - n and s3 < e3 - n do
+    local c = t1:byte(e1 - n)
+    if c ~= t2:byte(e2 - n) or c ~= t3:byte(e3 - n) or not is_space_enter_tab(t1, e1 - n - 1) then
+      break
+    end
+    n = n + 1
+  end
+  return n
+end
+
+local function merge_range_empty(r)
+  return r.start1 == r.end1 and r.start2 == r.end2 and r.start3 == r.end3
+end
+
+-- ByWordRt.MergeDefaultCorrector: trim whitespace shared by all three sides
+-- off each range's edges.
+local function merge_default_corrector(ranges, t1, t2, t3)
+  local out = {}
+  for _, r in ipairs(ranges) do
+    local end_cut = expand_ws_backward(t1, t2, t3, r.start1, r.start2, r.start3, r.end1, r.end2, r.end3)
+    local start_cut = expand_ws_forward(t1, t2, t3, r.start1, r.start2, r.start3,
+      r.end1 - end_cut, r.end2 - end_cut, r.end3 - end_cut)
+    local e = {
+      start1 = r.start1 + start_cut, end1 = r.end1 - end_cut,
+      start2 = r.start2 + start_cut, end2 = r.end2 - end_cut,
+      start3 = r.start3 + start_cut, end3 = r.end3 - end_cut,
+    }
+    if not merge_range_empty(e) then
+      out[#out + 1] = e
+    end
+  end
+  return out
+end
+
+-- ByWordRt.MergeIgnoreSpacesCorrector: expand over shared whitespace, trim
+-- each side's own edge whitespace, and drop ranges whose three sides only
+-- differ in whitespace.
+local function merge_ignore_spaces_corrector(ranges, t1, t2, t3)
+  local function trim(text, s, e)
+    while s < e and is_space_enter_tab(text, s) do
+      s = s + 1
+    end
+    while s < e and is_space_enter_tab(text, e - 1) do
+      e = e - 1
+    end
+    return s, e
+  end
+  local out = {}
+  for _, r in ipairs(ranges) do
+    local f = expand_ws_forward(t1, t2, t3, r.start1, r.start2, r.start3, r.end1, r.end2, r.end3)
+    local s1, s2, s3 = r.start1 + f, r.start2 + f, r.start3 + f
+    local b = expand_ws_backward(t1, t2, t3, s1, s2, s3, r.end1, r.end2, r.end3)
+    local e1, e2, e3 = r.end1 - b, r.end2 - b, r.end3 - b
+    s1, e1 = trim(t1, s1, e1)
+    s2, e2 = trim(t2, s2, e2)
+    s3, e3 = trim(t3, s3, e3)
+    local t = { start1 = s1, end1 = e1, start2 = s2, end2 = e2, start3 = s3, end3 = e3 }
+    if not merge_range_empty(t) then
+      local base = strip_whitespace(t2:sub(s2 + 1, e2))
+      local equal = strip_whitespace(t1:sub(s1 + 1, e1)) == base and strip_whitespace(t3:sub(s3 + 1, e3)) == base
+      if not equal then
+        out[#out + 1] = t
+      end
+    end
+  end
+  return out
+end
+
+-- ByWordRt.compare(text1, text2, text3, policy): three-way word comparison
+-- of left (text1), base (text2) and right (text3). Returns merge ranges as
+-- 0-based half-open char offsets (start1/end1 left, start2/end2 base,
+-- start3/end3 right). policy: "default" or "ignore_whitespace".
+function M.compare_merge(text1, text2, text3, policy)
+  local words1 = M.tokenize(text1)
+  local words2 = M.tokenize(text2)
+  local words3 = M.tokenize(text3)
+  local unchanged1 = unchanged_chars(text2, text1, words2, words1)
+  local unchanged2 = unchanged_chars(text2, text3, words2, words3)
+  local ranges = build_merge_ranges(unchanged1, unchanged2, #text1, #text2, #text3)
+  if policy == "ignore_whitespace" then
+    return merge_ignore_spaces_corrector(ranges, text1, text2, text3)
+  end
+  return merge_default_corrector(ranges, text1, text2, text3)
 end
 
 local function count_newlines(words, from, to)

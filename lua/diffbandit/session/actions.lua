@@ -1,7 +1,8 @@
 local nvim = require("diffbandit.util.nvim")
-local git_mod = require("diffbandit.git")
+local git_mod = require("diffbandit.vcs")
 local diff_mod = require("diffbandit.diff")
 local source_mod = require("diffbandit.util.source")
+local document = require("diffbandit.util.document")
 local text = require("diffbandit.util.text")
 local keep_view = require("diffbandit.session.keep_view")
 
@@ -26,6 +27,42 @@ function M.chunk_index_at_cursor(session)
     end
     if matches and meta.chunk then
       return meta.chunk
+    end
+  end
+  return nil
+end
+
+--- The display row (line_meta index) under the focused pane's cursor, or nil
+--- when the focus is outside the diff panes.
+function M.display_row_at_cursor(session)
+  local win = vim.api.nvim_get_current_win()
+  local ok, cursor = pcall(vim.api.nvim_win_get_cursor, win)
+  if not ok then
+    return nil
+  end
+  local row = cursor[1]
+  if win == session.connector_win then
+    return row
+  end
+  local field
+  if win == session.left_win or win == session.left_num_win then
+    field = "left_index"
+  elseif win == session.right_win or win == session.right_num_win then
+    field = "right_index"
+  else
+    return nil
+  end
+  if win == session.left_num_win or win == session.right_num_win then
+    -- Gutter rows follow wrapped screen rows, not source lines.
+    local maps_ok, left_map, right_map = pcall(session.row_maps, session, { stale_ok = true })
+    local map = maps_ok and (field == "left_index" and left_map or right_map) or nil
+    if map then
+      row = map:line_at_row(row)
+    end
+  end
+  for idx, meta in ipairs(session.view.line_meta or {}) do
+    if meta[field] == row then
+      return idx
     end
   end
   return nil
@@ -306,17 +343,52 @@ local function staged_parts(session, reference_text, index_text, worktree_text, 
   return parts
 end
 
--- Replace each part's `target` side lines in `lines` with its `source` side
--- lines from `source_lines`, bottom-up so earlier ranges stay valid.
-local function splice_parts(lines, parts, target, source, source_lines)
+-- The format to store spliced lines in: the target's own, except that a
+-- replacement running to the end of both sides brings the source's final
+-- newline with it. An empty target takes the source's format whole.
+local function spliced_format(target_total, target_format, source_format, reaches_end)
+  if target_total == 0 then
+    return vim.deepcopy(source_format)
+  end
+  local format = vim.deepcopy(target_format)
+  if reaches_end then
+    format.eol = source_format.eol
+  end
+  return format
+end
+
+-- Lines copied into a CRLF target come from decoded text, so only a source
+-- with mixed endings can still carry CRs; drop them so they do not double.
+local function replacement_lines(lines, start, count, target_format)
+  local copied = text.copy_range(lines, start, count)
+  if target_format.line_ending == "crlf" then
+    for index, line in ipairs(copied) do
+      copied[index] = (line:gsub("\r$", ""))
+    end
+  end
+  return copied
+end
+
+-- Replace each part's `target` side lines in the decoded `target_text` with
+-- its `source` side lines from the decoded `source_text`, bottom-up so
+-- earlier ranges stay valid; returns the result encoded for the target.
+local function splice_parts(target_text, parts, target, source, source_text)
+  local lines, target_format = text.decode(target_text or "")
+  local source_lines, source_format = text.decode(source_text or "")
+  local target_total = #lines
+  local reaches_end = false
   table.sort(parts, function(a, b)
     return a[target].start > b[target].start
   end)
   for _, part in ipairs(parts) do
+    if text.reaches_end(part[target].start, part[target].count, target_total)
+        and text.reaches_end(part[source].start, part[source].count, #source_lines) then
+      reaches_end = true
+    end
     lines = text.replace_range(lines, part[target].start, part[target].count,
-      text.copy_range(source_lines, part[source].start, part[source].count))
+      replacement_lines(source_lines, part[source].start, part[source].count, target_format))
   end
-  return lines
+  return lines, spliced_format(target_total, target_format, source_format, reaches_end)
 end
 
 local function staged_hunks_for_session(session, ctx, blobs)
@@ -399,7 +471,7 @@ local function apply_sides(session, source_side, target_side, opts)
   end
 
   local reference = staging_reference(ctx.opts)
-  local mapped_next
+  local mapped_next, mapped_format
   if mode == "all" and target == "index" and (source_side == "right" or (ctx.opts.base or "HEAD") ~= reference) then
     local reference_text, index_text, worktree_text = all_mode_texts(session, ctx, reference)
     local parts
@@ -410,7 +482,7 @@ local function apply_sides(session, source_side, target_side, opts)
       if #parts == 0 then
         return false, "nothing to stage in this hunk: it is already staged or committed"
       end
-      mapped_next = splice_parts(text.split_lines(index_text or ""), parts, "left", "right", text.split_lines(worktree_text or ""))
+      mapped_next, mapped_format = splice_parts(index_text, parts, "left", "right", worktree_text)
     else
       -- Unstage against a base other than the staging reference: restore
       -- the reference lines where this hunk has staged changes.
@@ -418,7 +490,7 @@ local function apply_sides(session, source_side, target_side, opts)
       if #parts == 0 then
         return false, "current hunk is not staged"
       end
-      mapped_next = splice_parts(text.split_lines(index_text or ""), parts, "right", "left", text.split_lines(reference_text or ""))
+      mapped_next, mapped_format = splice_parts(index_text, parts, "right", "left", reference_text)
     end
     -- An empty result for a path the target side lacks removes the index
     -- entry rather than staging an empty file.
@@ -440,16 +512,23 @@ local function apply_sides(session, source_side, target_side, opts)
 
   local next_text
   if mode == "all" and target == "index" and (source_side == "right" or (ctx.opts.base or "HEAD") ~= reference) then
-    next_text = mapped_next and text.to_text(mapped_next) or nil
+    next_text = mapped_next and text.encode(mapped_next, mapped_format) or nil
   else
     local range_hunk = opts.hunk or hunk
     local target_start, target_count = side_range(range_hunk, target_range_side)
     local source_start, source_count = side_range(range_hunk, source_side)
-    local replacement = text.copy_range(side_lines(session, source_side), source_start, source_count)
     if remove_target_for_absent_source(session, source_side, target_side, range_hunk) then
       next_text = nil
     else
-      next_text = text.to_text(text.replace_range(text.split_lines(current or ""), target_start, target_count, replacement))
+      local source = source_side == "left" and session.left or session.right
+      local source_lines = side_lines(session, source_side)
+      local source_format = { eol = source.eol ~= false, line_ending = source.line_ending }
+      local current_lines, current_format = text.decode(current or "")
+      local replacement = replacement_lines(source_lines, source_start, source_count, current_format)
+      local lines = text.replace_range(current_lines, target_start, target_count, replacement)
+      local reaches_end = text.reaches_end(target_start, target_count, #current_lines)
+        and text.reaches_end(source_start, source_count, #source_lines)
+      next_text = text.encode(lines, spliced_format(#current_lines, current_format, source_format, reaches_end))
     end
   end
 
@@ -481,12 +560,189 @@ local function apply_sides(session, source_side, target_side, opts)
   return true, nil
 end
 
+local function is_git_session(session)
+  local queue = session and session.file_queue
+  return queue ~= nil and queue.kind == "git"
+end
+
+-- Outside a repository (two-file views, and the diff editor behind
+-- `diffbandit edit`, used by jj split / squash -i) an editable pane is a plain
+-- file buffer: the hunk is written into it as an ordinary edit, so `u` undoes
+-- it and :w saves. The right side is editable by default; the left side only
+-- when the caller opts in (files(..., { editable_left = true })).
+--
+-- opts.others applies every hunk except the active one instead, so the target
+-- keeps only the active hunk's change: picking one hunk out of many in
+-- jj squash -i is one key rather than one per hunk. opts.range applies every
+-- hunk touching a span of lines (a visual selection). Either is one undo step.
+
+-- Hunks touching lines first..last of one side. A hunk with no lines on that
+-- side sits between two lines and counts when the span reaches both (or the
+-- file's edge), so selecting across a deletion takes it.
+local function hunks_in_range(session, range)
+  local total = #side_lines(session, range.side)
+  local first, last = math.min(range.first, range.last), math.max(range.first, range.last)
+  local picked = {}
+  for _, hunk in ipairs(session.hunks or {}) do
+    local start, count = side_range(hunk, range.side)
+    local touches
+    if count > 0 then
+      touches = start <= last and range_end(start, count) >= first
+    else
+      -- Zero-width: between line `start` and `start + 1`.
+      touches = (start >= first or start == 0) and (start < last or start >= total)
+    end
+    if touches then
+      picked[#picked + 1] = hunk
+    end
+  end
+  return picked
+end
+
+local function apply_to_editable_side(session, target_side, opts)
+  opts = opts or {}
+  local target = target_side == "left" and session.left or session.right
+  local bufnr = target_side == "left" and session.left_buf or session.right_buf
+  if not (target and target.editable and bufnr and vim.api.nvim_buf_is_valid(bufnr)) then
+    return false, "the " .. target_side .. " side is read-only in this diff"
+  end
+
+  local disk_snapshot = target.editable.disk_snapshot
+  if disk_snapshot ~= nil and document.disk_text(target.editable.path) ~= disk_snapshot then
+    return false, "the " .. target_side .. " file changed on disk; reload it (:e) before applying this hunk"
+  end
+
+  -- A pending debounced re-diff would leave the hunk ranges behind the text.
+  local current = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  if not vim.deep_equal(current, target.lines or {}) then
+    session:refresh_editable_side(target_side)
+  end
+
+  local hunks
+  if opts.range then
+    hunks = hunks_in_range(session, opts.range)
+    if #hunks == 0 then
+      return false, "no hunks in the selection"
+    end
+  else
+    local hunk, _, hunk_err = active_hunk(session)
+    if not hunk then
+      return false, hunk_err
+    end
+    hunks = { hunk }
+  end
+
+  if opts.others then
+    local hunk = hunks[1]
+    hunks = {}
+    for _, other in ipairs(session.hunks or {}) do
+      if other ~= hunk then
+        hunks[#hunks + 1] = other
+      end
+    end
+    if #hunks == 0 then
+      return false, "no other hunks in this file"
+    end
+  end
+  -- Bottom-up, so each edit leaves the target ranges above it in place.
+  table.sort(hunks, function(a, b)
+    local a_start = side_range(a, target_side)
+    local b_start = side_range(b, target_side)
+    return a_start > b_start
+  end)
+
+  local source_side = target_side == "left" and "right" or "left"
+  local source = source_side == "left" and session.left or session.right
+  local source_lines = side_lines(session, source_side)
+  local target_total = #(target.lines or {})
+
+  -- Start a separate undo step for each hunk action.
+  vim.api.nvim_buf_call(bufnr, function()
+    vim.cmd("let &undolevels = &undolevels")
+  end)
+
+  for _, each in ipairs(hunks) do
+    local source_start, source_count = side_range(each, source_side)
+    local target_start, target_count = side_range(each, target_side)
+    local replacement = text.copy_range(source_lines, source_start, source_count)
+
+    -- Convert the hunk's line range to Neovim's zero-based, end-exclusive span.
+    local first = target_count == 0 and target_start or (target_start - 1)
+    first = math.max(first, 0)
+    local last = target_count == 0 and first or (first + target_count)
+
+    local reaches_end = text.reaches_end(target_start, target_count, target_total)
+      and text.reaches_end(source_start, source_count, #(source.lines or {}))
+
+    vim.api.nvim_buf_set_lines(bufnr, first, last, false, replacement)
+
+    if reaches_end then
+      -- The copied tail carries the source's final-newline state. Recorded
+      -- against this undo step so `u` restores the options with the text.
+      local wanted = { endofline = source.eol ~= false }
+      if source.eol == false then
+        wanted.fixendofline = false
+      end
+      document.set_eol_state_for_change(target.editable, bufnr, wanted)
+    end
+  end
+
+  session.suppress_editable_textchanged_ticks = session.suppress_editable_textchanged_ticks or {}
+  session.suppress_editable_textchanged_ticks[target_side] = vim.api.nvim_buf_get_changedtick(bufnr)
+  session:refresh_editable_side(target_side)
+  return true, nil
+end
+
 function M.apply_left(session)
+  if not is_git_session(session) then
+    return apply_to_editable_side(session, "right")
+  end
   return apply_sides(session, "left", "right", { action = "apply_left" })
 end
 
 function M.apply_right(session)
+  if not is_git_session(session) then
+    return apply_to_editable_side(session, "left")
+  end
   return apply_sides(session, "right", "left", { action = "apply_right" })
+end
+
+-- Apply every hunk touching lines first..last of the focused pane (a visual
+-- selection). Editable (non-Git) diffs only.
+local function apply_range(session, target_side, first, last)
+  if is_git_session(session) then
+    return false, "applying a selection of hunks works only in an editable diff"
+  end
+  local win = vim.api.nvim_get_current_win()
+  local side = (win == session.left_win and "left") or (win == session.right_win and "right") or nil
+  if not side then
+    return false, "select lines in the left or right pane"
+  end
+  return apply_to_editable_side(session, target_side, { range = { side = side, first = first, last = last } })
+end
+
+function M.apply_left_range(session, first, last)
+  return apply_range(session, "right", first, last)
+end
+
+function M.apply_right_range(session, first, last)
+  return apply_range(session, "left", first, last)
+end
+
+-- Keep only the active hunk's change in the editable target: every other hunk
+-- takes the source side. Editable (non-Git) diffs only, such as jj squash -i.
+function M.apply_left_others(session)
+  if is_git_session(session) then
+    return false, "applying every other hunk works only in an editable diff"
+  end
+  return apply_to_editable_side(session, "right", { others = true })
+end
+
+function M.apply_right_others(session)
+  if is_git_session(session) then
+    return false, "applying every other hunk works only in an editable diff"
+  end
+  return apply_to_editable_side(session, "left", { others = true })
 end
 
 function M.stage(session)
@@ -498,9 +754,19 @@ function M.stage(session)
   if capability_err then
     return false, capability_err
   end
+  local caps = git_mod.capabilities(ctx.queue or ctx.root)
+  if not caps.hunk_stage then
+    return false, "hunk staging is not supported in " .. (caps.label or "this") .. " repositories"
+  end
   local mode = ctx.opts.mode or "unstaged"
   if mode ~= "unstaged" and mode ~= "all" then
     return false, "stage hunk is only available in unstaged or all Git diffs"
+  end
+  -- Backends without an index (jj) may need to set up a stage target;
+  -- git has no prepare_stage (the proxy returns nil).
+  local ready, prep_err = git_mod.prepare_stage(ctx.root, ctx.opts, "stage")
+  if ready == false then
+    return false, prep_err
   end
   return apply_sides(session, "right", "left", { action = "stage" })
 end
@@ -514,9 +780,17 @@ function M.unstage(session)
   if capability_err then
     return false, capability_err
   end
+  local caps = git_mod.capabilities(ctx.queue or ctx.root)
+  if not caps.hunk_stage then
+    return false, "hunk staging is not supported in " .. (caps.label or "this") .. " repositories"
+  end
   local mode = ctx.opts.mode or "unstaged"
   if mode ~= "staged" and mode ~= "all" then
     return false, "unstage hunk is only available in staged or all Git diffs"
+  end
+  local ready, prep_err = git_mod.prepare_stage(ctx.root, ctx.opts, "unstage")
+  if ready == false then
+    return false, prep_err
   end
   if mode == "all" and (ctx.opts.base or "HEAD") ~= staging_reference(ctx.opts) then
     return apply_sides(session, "left", "left", { action = "unstage" })
@@ -563,6 +837,10 @@ function M.toggle_stage(session)
   local capability_err = action_capability_error(ctx)
   if capability_err then
     return false, capability_err
+  end
+  local caps = git_mod.capabilities(ctx.queue or ctx.root)
+  if not caps.hunk_stage then
+    return false, "hunk staging is not supported in " .. (caps.label or "this") .. " repositories"
   end
   local mode = ctx.opts.mode or "unstaged"
   if mode == "unstaged" then
@@ -709,6 +987,42 @@ function M.mark_undo_position(session, path)
   end
 end
 
+-- The undo step a buffer was at before `seq` was made: the entry listed just
+-- before it, on its own branch (alternate branches share that parent).
+local function parent_undo_seq(entries, seq, parent)
+  parent = parent or 0
+  for _, entry in ipairs(entries or {}) do
+    if entry.seq == seq then
+      return parent
+    end
+    local found = parent_undo_seq(entry.alt, seq, parent)
+    if found then
+      return found
+    end
+    parent = entry.seq
+  end
+  return nil
+end
+
+--- Re-reading the right pane's file (:checktime, autoread, :e) adds an undo
+--- step even when the text is the same, as it is after an action wrote the
+--- file. When that step sits right on top of the newest action, keep the
+--- action tied to the pane so `u` still undoes it. A reload that brought in
+--- someone else's change is refused by M.undo, which checks the file first.
+function M.note_buffer_reload(session, bufnr)
+  local entry = M.latest_undo(session)
+  if not (entry and bufnr == session.right_buf and entry.right_undo_buf == bufnr) then
+    return
+  end
+  local ok, tree = pcall(vim.api.nvim_buf_call, bufnr, vim.fn.undotree)
+  if not (ok and type(tree) == "table") then
+    return
+  end
+  if parent_undo_seq(tree.entries, tree.seq_cur) == entry.right_undo_seq then
+    mark_entry(session, entry)
+  end
+end
+
 --- After the pane switches files: edits from here on undo before an action on a
 --- file that left the queue, and edits from before do not.
 function M.note_file_shown(session)
@@ -773,6 +1087,9 @@ function M.staged_chunk_states(session)
     return states
   end
   if action_capability_error(ctx) then
+    return states
+  end
+  if not git_mod.capabilities(ctx.queue or ctx.root).hunk_stage then
     return states
   end
   local mode = ctx.opts.mode or "unstaged"

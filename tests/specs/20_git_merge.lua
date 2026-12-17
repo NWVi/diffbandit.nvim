@@ -561,6 +561,182 @@ if vim.fn.executable("git") == 1 then
   end
 
   do
+    local tree_entries = {
+      { status = "M", path = "a.md", kind = "modified" },
+      { status = "M", path = "lua/diffbandit/git/init.lua", kind = "modified" },
+      { status = "M", path = "lua/diffbandit/git/sources.lua", kind = "modified" },
+      { status = "M", path = "lua/diffbandit/panel/init.lua", kind = "modified" },
+      { status = "M", path = "zeta.md", kind = "modified" },
+    }
+    local session = {
+      config = config,
+      file_queue = { root = "/tmp/tree-repo", entries = tree_entries },
+      panel = { view = "tree", stage_states = {}, collapsed_dirs = {} },
+    }
+    local rows = panel_mod._private.build_rows(session)
+    local function shape(list)
+      local out = {}
+      for _, row in ipairs(list) do
+        out[#out + 1] = row.type .. "|" .. vim.trim(row.type == "file" and row.entry.path or row.text)
+      end
+      return table.concat(out, "\n")
+    end
+    assert_eq(shape(rows), table.concat({
+      "section|▾ Changes  5 files",
+      "file|a.md",
+      "dir|▾ lua/diffbandit/",
+      "dir|▾ git/",
+      "file|lua/diffbandit/git/init.lua",
+      "file|lua/diffbandit/git/sources.lua",
+      "dir|▾ panel/",
+      "file|lua/diffbandit/panel/init.lua",
+      "file|zeta.md",
+    }, "\n"), "Tree view nests compacted folders in file-queue order")
+    local order = {}
+    for _, row in ipairs(rows) do
+      if row.type == "file" then
+        order[#order + 1] = row.index
+      end
+    end
+    assert_eq(table.concat(order, ","), "1,2,3,4,5", "Tree file rows follow the queue order ]f/[f step through")
+    assert_eq(rows[3].dir, "lua/diffbandit", "Tree view compacts single-child folder chains")
+    assert_eq(rows[4].dir, "lua/diffbandit/git", "Nested folder keeps its full path")
+    assert_eq(rows[5].text:find("lua/diffbandit", 1, true), nil, "Tree file rows omit the parent hint")
+    assert_eq(#rows[5].text:match("^%s*") > #rows[4].text:match("^%s*"), true,
+      "Files are indented deeper than their folder")
+
+    session.panel.collapsed_dirs[rows[4].key] = true
+    rows = panel_mod._private.build_rows(session)
+    assert_eq(rows[4].collapsed, true, "Collapsed folder is marked")
+    assert_eq(vim.trim(rows[4].text), "▸ git/", "Collapsed folder uses the closed icon")
+    assert_eq(rows[5].dir, "lua/diffbandit/panel", "Collapsed folder hides its files")
+    assert_eq(#rows, 7, "Collapsed tree row count")
+
+    -- Collapsed folders are remembered per repository across panel rebuilds.
+    local state = require("diffbandit.state")
+    local function fresh(root)
+      return panel_mod._private.build_rows({
+        config = config,
+        file_queue = { root = root, entries = tree_entries },
+        panel = { view = "tree", stage_states = {} },
+      })
+    end
+    local first = fresh("/tmp/tree-repo-a")
+    state.panel_collapsed_dirs["/tmp/tree-repo-a"][first[3].key] = true
+    assert_eq(fresh("/tmp/tree-repo-a")[3].collapsed, true, "Collapsed folders survive a panel rebuild")
+    assert_eq(fresh("/tmp/tree-repo-b")[3].collapsed, false, "Collapsed folders do not leak to another repo")
+    state.panel_collapsed_dirs["/tmp/tree-repo-a"] = nil
+    state.panel_collapsed_dirs["/tmp/tree-repo-b"] = nil
+  end
+
+  do
+    local state = require("diffbandit.state")
+    local nav_buf = vim.api.nvim_create_buf(false, true)
+    local previous_win = vim.api.nvim_get_current_win()
+    vim.cmd("topleft vsplit")
+    local nav_win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(nav_win, nav_buf)
+    vim.api.nvim_win_set_width(nav_win, 40)
+    vim.wo[nav_win].number = false
+    vim.wo[nav_win].signcolumn = "no"
+    local opened = {}
+    local session = {
+      ns = vim.api.nvim_create_namespace("DiffBanditPanelTreeTest"),
+      config = config,
+      file_queue = {
+        root = "/tmp/tree-window-repo",
+        entries = {
+          { status = "M", path = "a.md", kind = "modified" },
+          { status = "M", path = "src/deep/one.lua", kind = "modified" },
+          { status = "M", path = "src/deep/two.lua", kind = "modified" },
+          { status = "M", path = "src/very/long/folder/name/for/truncation/three.lua", kind = "modified" },
+        },
+      },
+      panel = { nav_buf = nav_buf, nav_win = nav_win, view = "tree", stage_states = {}, collapsed_dirs = {} },
+      file_queue_index = 1,
+      goto_queue_file = function(_, index)
+        opened[#opened + 1] = index
+      end,
+    }
+    local current_ns = vim.api.nvim_create_namespace("DiffBanditPanelCurrent")
+    local function rows()
+      return session.panel.rows
+    end
+    local function cursor_row()
+      return rows()[vim.api.nvim_win_get_cursor(nav_win)[1]]
+    end
+    local function marker_row()
+      local marks = vim.api.nvim_buf_get_extmarks(nav_buf, current_ns, 0, -1, {})
+      return marks[1] and rows()[marks[1][2] + 1]
+    end
+    local function row_for_path(path)
+      for index, row in ipairs(rows()) do
+        if (row.type == "file" and row.entry.path == path) or row.dir == path then
+          return index
+        end
+      end
+    end
+
+    panel_mod.render_nav(session, 1)
+    for _, row in ipairs(rows()) do
+      assert_eq(vim.fn.strdisplaywidth(row.text) <= 40, true, "Tree rows fit the nav window width: " .. row.text)
+    end
+
+    -- za on a file collapses the folder holding it; <CR> on a file does not.
+    vim.api.nvim_win_set_cursor(nav_win, { row_for_path("src/deep/two.lua"), 0 })
+    assert_eq(panel_mod.toggle_dir(session), false, "<CR> on a file row leaves folders alone")
+    assert_eq(panel_mod.toggle_dir(session, { parent = true }), true, "za on a file row collapses its folder")
+    assert_eq(cursor_row().dir, "src/deep", "Cursor lands on the folder za collapsed")
+    assert_eq(cursor_row().collapsed, true, "Folder collapsed from a file row is collapsed")
+
+    -- Opening a file inside a collapsed folder reveals it.
+    session.file_queue_index = 2
+    panel_mod.sync_current(session)
+    assert_eq(row_for_path("src/deep/one.lua") ~= nil, true, "Opening a file expands its collapsed folder")
+    assert_eq(marker_row().entry.path, "src/deep/one.lua", "The open-file marker is on the opened file")
+
+    -- Collapsing the folder of the file already open keeps it collapsed and
+    -- moves the marker to the folder.
+    vim.api.nvim_win_set_cursor(nav_win, { row_for_path("src/deep"), 0 })
+    panel_mod.toggle_dir(session)
+    panel_mod.sync_current(session)
+    assert_eq(row_for_path("src/deep/one.lua"), nil, "A folder collapsed over the open file stays collapsed")
+    assert_eq(marker_row().dir, "src/deep", "The open-file marker falls back to the collapsed folder")
+
+    -- ]c on a folder row skips to the next file, not the next folder.
+    vim.api.nvim_win_set_cursor(nav_win, { row_for_path("src/deep"), 0 })
+    panel_mod.navigate_change(session, "next")
+    assert_eq(opened[#opened], 4, "]c on a folder row opens the next file below it")
+
+    -- Resizing the window re-renders rows to the new width.
+    vim.api.nvim_set_current_win(nav_win)
+    panel_mod._private.watch_resize(session)
+    vim.api.nvim_win_set_width(nav_win, 28)
+    vim.api.nvim_exec_autocmds("WinResized", {})
+    assert_eq(session.panel.rendered_width, 28, "Resize re-renders the nav rows")
+    for _, row in ipairs(rows()) do
+      assert_eq(vim.fn.strdisplaywidth(row.text) <= 28, true, "Rows track the resized width: " .. row.text)
+    end
+
+    -- t switches to the flat list and back, keeping the selection.
+    vim.api.nvim_win_set_cursor(nav_win, { row_for_path("a.md"), 0 })
+    panel_mod.toggle_view(session)
+    assert_eq(panel_mod.view_mode(session), "list", "toggle_view switches to the flat list")
+    for _, row in ipairs(rows()) do
+      assert_eq(row.type ~= "dir", true, "Flat list has no folder rows")
+    end
+    assert_eq(cursor_row().entry.path, "a.md", "toggle_view keeps the selected file")
+    panel_mod.toggle_view(session)
+    assert_eq(panel_mod.view_mode(session), "tree", "toggle_view switches back to the tree")
+
+    state.panel_view = nil
+    pcall(vim.api.nvim_del_autocmd, session.panel.resize_autocmd)
+    vim.api.nvim_win_close(nav_win, true)
+    vim.api.nvim_set_current_win(previous_win)
+    vim.api.nvim_buf_delete(nav_buf, { force = true })
+  end
+
+  do
     local nav_buf = vim.api.nvim_create_buf(false, true)
     local original_file_stage_states = git_mod.file_stage_states
     local called = false
@@ -2320,6 +2496,48 @@ do
 end
 
 do
+  local original_notify = vim.notify
+  local messages = {}
+  vim.notify = function(msg)
+    messages[#messages + 1] = msg
+  end
+  local fake = setmetatable({
+    config = { navigation = { confirm_file_boundary = false } },
+    file_queue = { entries = { { path = "one" }, { path = "two" } } },
+    file_queue_index = 1,
+    transitions = {},
+  }, Session)
+  fake.goto_queue_file = function(self, index, chunk_position)
+    self.transitions[#self.transitions + 1] = {
+      index = index,
+      chunk_position = chunk_position,
+    }
+    self.file_queue_index = index
+    return true
+  end
+
+  assert_eq(fake:confirm_file_boundary("next"), true,
+    "Unconfirmed next boundary press should be handled")
+  assert_eq(#fake.transitions, 1,
+    "Unconfirmed next boundary press should open the next file")
+  assert_eq(fake.transitions[1].index, 2,
+    "Unconfirmed next boundary press should target the next file")
+  assert_eq(fake.transitions[1].chunk_position, "top",
+    "Unconfirmed next file transition should land at the top of the next file")
+  assert_eq(fake:confirm_file_boundary("prev"), true,
+    "Unconfirmed previous boundary press should be handled")
+  assert_eq(#fake.transitions, 2,
+    "Unconfirmed previous boundary press should open the previous file")
+  assert_eq(fake.transitions[2].index, 1,
+    "Unconfirmed previous boundary press should target the previous file")
+  assert_eq(fake.pending_file_boundary, nil,
+    "Unconfirmed boundary presses should not arm a transition")
+  assert_eq(#messages, 0,
+    "Unconfirmed boundary presses should not notify")
+  vim.notify = original_notify
+end
+
+do
   local fake = {
     file_queue = { entries = { { path = "one" }, { path = "two" }, { path = "three" } }, index = 2 },
     file_queue_index = 2,
@@ -2704,4 +2922,213 @@ do
   git_test_command({ "switch", "-q", "--detach" }, repo)
   local short = vim.trim(git_test_command({ "rev-parse", "--short", "HEAD" }, repo))
   assert_eq(git_mod.current_branch(repo), "detached " .. short, "a detached HEAD reports its commit")
+end
+
+-- ==============================================================================
+-- Merge: resolve simple conflicts (the magic wand, issue #17)
+-- ==============================================================================
+-- A port of IntelliJ's MergeResolveUtil.tryResolve; the cases below are
+-- MergeResolveUtilTest's (simple variant), plus the example from the issue.
+do
+  local simple_mod = require("diffbandit.merge.simple_resolve")
+  local function check(base, left, right, expected, label)
+    assert_eq(simple_mod.resolve_text(left, base, right), expected, label)
+  end
+  check("", "", "", "", "empty texts")
+  check("x x x", "x Y x", "x x x", "x Y x", "a change on one side")
+  check("x x", "x x", "x Y x", "x Y x", "an insertion on one side")
+  check("x X x", "x x", "x X x", "x x", "a deletion on one side")
+  check("x x x", "x Y x", "x Y x", "x Y x", "the same change on both sides")
+  check("x X x", "x x", "x x", "x x", "the same deletion on both sides")
+  check("x x x", "x Y x x", "x x Z x", "x Y x Z x", "separate insertions")
+  check("x", "x Y", "Z x", "Z x Y", "insertions at either end")
+  check("x x", "x", "Z x x", "Z x", "a deletion and a separate insertion")
+  check("x x x", "x Y x", "x Z x", nil, "different changes to one word conflict")
+  check("x x", "x Y x", "x Z x", nil, "different insertions at one point conflict")
+  check("version: 1.0.0", "version: 2.0.0", "version: 1.0.4", "version: 2.0.4",
+    "punctuation separates words (IDEA-200696)")
+  check("i\n", "i", "\ni", "i", "regression: newline edits")
+  check("Y X Y", "Y C\nX\nC Y", "Y \nX\n Y", "Y \nC\nX\nC Y", "regression: lines around a word")
+  check("foo(a, b)", "foo(a, b, c)", "bar(a, b)", "bar(a, b, c)", "the issue's example")
+
+  -- The whitespace pass: a reindent on one side, a rename on the other.
+  local base = table.concat({
+    "  public static class ChangeData {",
+    "    @NotNull public final ChangeKind kind;",
+    "  }",
+    "",
+    "  private enum ChangeKind {",
+    "    MODIFIED((byte)0),",
+    "    RENAMED_FROM((byte)1);",
+  }, "\n")
+  local left = table.concat({
+    "  public enum ChangeKind {",
+    "    NOT_CHANGED((byte)-1),",
+    "    MODIFIED((byte)0),",
+    "    ADDED((byte)1);",
+  }, "\n")
+  local right = table.concat({
+    "  public static class ChangeData {",
+    "  @NotNull public final ChangeKind kind;",
+    "}",
+    "",
+    "private enum ChangeKind {",
+    "  MODIFIED((byte)0),",
+    "  RENAMED_FROM((byte)1);",
+  }, "\n")
+  local expected = table.concat({
+    "  public enum ChangeKind {",
+    "    NOT_CHANGED((byte)-1),",
+    "  MODIFIED((byte)0),",
+    "  ADDED((byte)1);",
+  }, "\n")
+  check(base, left, right, expected, "a reindent does not block the other side's change")
+  assert_eq(simple_mod.resolve_text(left, base, right, { ignore_whitespace = false }), nil,
+    "without the whitespace pass the reindent collides")
+
+  -- Lines: no lines and one empty line stay distinct.
+  assert_eq(table.concat(assert(simple_mod.resolve_lines({ "x" }, {}, { "x" })), ","), "",
+    "a deleted line resolves to no lines")
+  assert_eq(#assert(simple_mod.resolve_lines({ "x" }, {}, { "x" })), 0, "deletion leaves zero lines")
+  assert_eq(#assert(simple_mod.resolve_lines({ "x" }, { "" }, { "x" })), 1, "an emptied line stays one line")
+end
+
+-- Planning against the current result: clusters, side lines, and conflicts
+-- the result already changed.
+do
+  local simple_mod = require("diffbandit.merge.simple_resolve")
+  local text_mod = require("diffbandit.util.text")
+  local base = { "keep", "foo(a, b)", "keep2", "x = 1", "keep3" }
+  local local_lines = { "keep", "foo(a, b, c)", "keep2", "x = 2", "keep3" }
+  local remote_lines = { "keep", "bar(a, b)", "keep2", "x = 3", "keep3" }
+  local data = merge_mod.data_from_texts("/tmp", "wand.txt", {
+    base = text_mod.to_text(base),
+    local_text = text_mod.to_text(local_lines),
+    remote = text_mod.to_text(remote_lines),
+  }, {})
+  assert_eq(#data.conflicts, 2, "fixture: two conflicts")
+  local clusters = simple_mod.clusters(data.conflicts)
+  assert_eq(#clusters, 2, "separate conflicts are separate clusters")
+  assert_eq(table.concat(assert(simple_mod.side_lines(base, local_lines, data.local_hunks, 2, 1)), ","),
+    "foo(a, b, c)", "side lines for a region apply that side's hunk")
+
+  local plan = simple_mod.plan(data, base, {})
+  assert_eq(#plan.edits, 1, "one conflict is simple")
+  assert_eq(plan.not_simple, 1, "x = 2 against x = 3 is not")
+  local result = text_mod.replace_range(base, plan.edits[1].start, plan.edits[1].count, plan.edits[1].replacement)
+  assert_eq(table.concat(result, "|"), "keep|bar(a, b, c)|keep2|x = 1|keep3", "the simple conflict resolves in place")
+
+  local again = simple_mod.plan(data, result, {})
+  assert_eq(#again.edits, 0, "a resolved conflict is not resolved twice")
+  assert_eq(again.touched, 1, "it counts as already changed")
+
+  -- Rows above the conflict moved: the edit follows them.
+  local shifted = { "new", "lines", "keep", "foo(a, b)", "keep2", "x = 1", "keep3" }
+  local shifted_plan = simple_mod.plan(data, shifted, {})
+  assert_eq(shifted_plan.edits[1].start, 4, "the edit lands on the conflict's current row")
+
+  -- Overlapping regions (one local hunk against two remote hunks) cluster.
+  local grouped = simple_mod.clusters({
+    { base_start = 2, base_count = 3 },
+    { base_start = 4, base_count = 1 },
+    { base_start = 7, base_count = 0 },
+  })
+  assert_eq(#grouped, 2, "overlapping regions share a cluster")
+  assert_eq(grouped[1].start .. "+" .. grouped[1].count, "2+3", "cluster spans its regions")
+  assert_eq(grouped[2].start .. "+" .. grouped[2].count, "7+0", "an insertion cluster has no base lines")
+
+  -- Both sides inserting different text at one point is never simple; the
+  -- same insertion is.
+  local ins = merge_mod.data_from_texts("/tmp", "ins.txt", {
+    base = "a\nb\n", local_text = "a\nX\nb\n", remote = "a\nX\nb\n",
+  }, {})
+  if #ins.conflicts > 0 then
+    local ins_plan = simple_mod.plan(ins, { "a", "b" }, {})
+    assert_eq(#ins_plan.edits, 1, "an identical insertion on both sides is simple")
+    assert_eq(table.concat(ins_plan.edits[1].replacement, ","), "X", "it is inserted once")
+  end
+  local clash = merge_mod.data_from_texts("/tmp", "clash.txt", {
+    base = "a\nb\n", local_text = "a\nX\nb\n", remote = "a\nY\nb\n",
+  }, {})
+  assert_eq(#clash.conflicts, 1, "fixture: competing insertions conflict")
+  assert_eq(#simple_mod.plan(clash, { "a", "b" }, {}).edits, 0, "competing insertions are not simple")
+end
+
+-- The merge view: gS resolves every simple conflict in one undoable change,
+-- gs the one at the cursor, the header counts them, and the auto option runs
+-- the wand when the file opens.
+do
+  local text_mod = require("diffbandit.util.text")
+  local base = { "keep", "foo(a, b)", "keep2", "x = 1", "keep3", "say(hello)", "end" }
+  local local_lines = { "keep", "foo(a, b, c)", "keep2", "x = 2", "keep3", "say(hello, world)", "end" }
+  local remote_lines = { "keep", "bar(a, b)", "keep2", "x = 3", "keep3", "shout(hello)", "end" }
+  local function data()
+    local d = merge_mod.data_from_texts(vim.fn.tempname(), "wand-session.txt", {
+      base = text_mod.to_text(base),
+      local_text = text_mod.to_text(local_lines),
+      remote = text_mod.to_text(remote_lines),
+    }, config)
+    vim.fn.mkdir(d.root, "p")
+    return d
+  end
+  local function result_text(session)
+    return table.concat(vim.api.nvim_buf_get_lines(session.result_buf, 0, -1, false), "|")
+  end
+
+  local session = assert((merge_mod.start(data(), config, {})))
+  assert_eq(#session.conflicts, 3, "fixture: three conflicts")
+  assert_eq(type(buffer_keymap_callback(session.result_buf, "n", config.merge.keys.resolve_simple)), "function",
+    "gs is mapped in the result pane")
+  assert_eq(type(buffer_keymap_callback(session.local_buf, "n", config.merge.keys.resolve_all_simple)), "function",
+    "gS is mapped in the side panes")
+
+  -- gs on a conflict that is not simple changes nothing.
+  vim.api.nvim_set_current_win(session.result_win)
+  vim.api.nvim_win_set_cursor(session.result_win, { 4, 0 })
+  assert_eq(session:resolve_simple_conflicts({ quiet = true }), false, "x = 2 / x = 3 is not simple")
+  assert_eq(result_text(session), table.concat(base, "|"), "nothing changed")
+
+  -- gs at the first conflict resolves only that one.
+  vim.api.nvim_win_set_cursor(session.result_win, { 2, 0 })
+  assert_eq(session:resolve_simple_conflicts({ quiet = true }), true, "gs resolves the conflict at the cursor")
+  assert_eq(result_text(session), "keep|bar(a, b, c)|keep2|x = 1|keep3|say(hello)|end", "only that conflict")
+  assert_eq(session:auto_resolved_count(), 1, "the header counts one auto-resolved conflict")
+  assert_ne(session:status_text():find("1 auto%-resolved"), nil, "status names the count")
+
+  -- A hand edit to the last conflict keeps gS away from it.
+  vim.api.nvim_buf_set_lines(session.result_buf, 5, 6, false, { "by hand" })
+  vim.cmd("let &undolevels = &undolevels")
+  assert_eq(session:resolve_simple_conflicts({ all = true, quiet = true }), false,
+    "gS has nothing left: one done, one by hand, one not simple")
+  vim.api.nvim_buf_set_lines(session.result_buf, 5, 6, false, { "say(hello)" })
+  vim.cmd("let &undolevels = &undolevels")
+
+  -- gS resolves what is left in one change; one u reverts it.
+  assert_eq(session:resolve_simple_conflicts({ all = true, quiet = true }), true, "gS resolves the rest")
+  assert_eq(result_text(session), "keep|bar(a, b, c)|keep2|x = 1|keep3|shout(hello, world)|end",
+    "both simple conflicts are resolved, the real one is left")
+  assert_eq(session:auto_resolved_count(), 2, "two auto-resolved")
+  vim.api.nvim_buf_call(session.result_buf, function()
+    vim.cmd("silent undo")
+  end)
+  assert_eq(result_text(session), "keep|bar(a, b, c)|keep2|x = 1|keep3|say(hello)|end", "u reverts the gS pass")
+  assert_eq(session:auto_resolved_count(), 1, "undo takes it out of the count")
+  pcall(vim.api.nvim_set_option_value, "modified", false, { buf = session.result_buf })
+  session:close()
+
+  -- merge.auto_resolve_simple and merge.auto_apply_non_conflicting.
+  local auto_config = config_mod.apply({ merge = { auto_resolve_simple = true, auto_apply_non_conflicting = true } })
+  local d = data()
+  d.base_lines[#d.base_lines + 1] = "tail"
+  d.local_lines[#d.local_lines + 1] = "tail"
+  d.remote_lines[#d.remote_lines + 1] = "TAIL"
+  d.result_lines = vim.deepcopy(d.base_lines)
+  d.conflicts, d.non_conflicting, d.local_hunks, d.remote_hunks =
+    merge_model_mod.build_regions(d.base_lines, d.local_lines, d.remote_lines, auto_config)
+  local auto = assert((merge_mod.start(d, auto_config, {})))
+  assert_eq(result_text(auto), "keep|bar(a, b, c)|keep2|x = 1|keep3|shout(hello, world)|end|TAIL",
+    "opening the file resolves simple conflicts and applies non-conflicting changes")
+  assert_eq(auto:auto_resolved_count(), 2, "the auto pass counts too")
+  pcall(vim.api.nvim_set_option_value, "modified", false, { buf = auto.result_buf })
+  auto:close()
 end

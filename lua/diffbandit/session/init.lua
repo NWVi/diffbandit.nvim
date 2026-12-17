@@ -7,9 +7,13 @@ local document = require("diffbandit.util.document")
 local overview = require("diffbandit.util.overview")
 local amend_mode = require("diffbandit.util.amend_mode")
 local queue_host = require("diffbandit.host.queue")
+local quickfix = require("diffbandit.host.quickfix")
+local git = require("diffbandit.git")
+local fugitive = require("diffbandit.git.fugitive")
 local ui = require("diffbandit.util.ui")
 local rowmap = require("diffbandit.util.rowmap")
 local connector_width = require("diffbandit.connector.width")
+local separator_bridge = require("diffbandit.connector.bridge")
 local keymaps = require("diffbandit.util.keymaps")
 local session_layout = require("diffbandit.session.layout")
 local render_host = require("diffbandit.session.render_host")
@@ -21,6 +25,8 @@ local diff_document = require("diffbandit.diff.document")
 local kitty = require("diffbandit.kitty")
 local winbar = require("diffbandit.util.winbar")
 local layout = require("diffbandit.util.layout")
+local open_file = require("diffbandit.session.open_file")
+local events = require("diffbandit.events")
 
 local Session = {}
 Session.__index = Session
@@ -37,6 +43,46 @@ end
 
 local function is_git_queue(queue)
   return queue and queue.kind == "git"
+end
+
+local function has_panel_queue(queue)
+  return queue ~= nil and (queue.kind == "git" or queue.kind == "custom")
+end
+
+local function is_active_editable(source)
+  return source ~= nil and source.editable ~= nil and source.editable.deferred ~= true
+end
+
+local function prepare_editable_side(source, defer)
+  if not (source and source.editable) then
+    return
+  end
+  local editable = source.editable
+  if editable.bufnr and vim.api.nvim_buf_is_loaded(editable.bufnr) then
+    editable.deferred = nil
+    document.refresh_source_from_editable(source)
+    return
+  end
+  local existing = editable.path and document.find_loaded_buffer(editable.path) or nil
+  if existing then
+    editable.bufnr = existing
+    editable.deferred = nil
+    document.refresh_source_from_editable(source)
+    return
+  end
+  if defer then
+    editable.bufnr = nil
+    editable.deferred = true
+    return
+  end
+  editable.deferred = nil
+  local acquired, acquire_err = document.acquire_buffer(editable)
+  if acquired then
+    document.refresh_source_from_editable(source)
+  else
+    nvim.notify_warn(tostring(acquire_err))
+    source.editable = nil
+  end
 end
 
 local function git_action_markers_enabled(queue, index)
@@ -85,23 +131,32 @@ end
 -- Width/marker fields shared by Session.start and replace_sources; both must
 -- recompute these identically whenever sources or view change.
 local function assign_pane_metrics(self, sources, view)
-  self.left_number_width = math.max(2, display_number_width(sources.left))
+  self.left_number_width = display_number_width(sources.left)
   self.right_number_width = display_number_width(sources.right)
   self.stage_marker_width = git_action_markers_enabled(self.file_queue, self.file_queue_index) and 1 or 0
   self.left_stage_marker_width = 0
   self.right_stage_marker_width = self.stage_marker_width
-  self.left_number_pane_width = self.left_number_width + 1 + self.left_stage_marker_width
-  self.right_number_pane_width = self.right_number_width + 1 + self.right_stage_marker_width
+  self.left_number_pane_width = ui.number_pane_width(self.left_number_width) + self.left_stage_marker_width
+  self.right_number_pane_width = ui.number_pane_width(self.right_number_width) + self.right_stage_marker_width
   self.connector_core_width = connector_width.base(view, self.config)
+end
+
+local function entry_identity(entry)
+  if not entry then
+    return nil
+  end
+  return { path = entry.path, old_path = entry.old_path }
 end
 
 function Session.start(sources, config, opts)
   opts = opts or {}
   local self = setmetatable({}, Session)
   self.id = state.next_session_id()
+  self.kind = "diff"
   self.config = config
   self.file_queue = opts.queue
   self.file_queue_index = opts.queue and (opts.queue.index or 1) or nil
+  self.last_emitted_file = entry_identity(queue_host.current_entry(self))
   self.document_lru = diff_document.new_lru()
   local model, err = build_document_for_sources(self, sources, config)
   if not model then
@@ -140,6 +195,7 @@ function Session.start(sources, config, opts)
   self.panel_amend = opts.panel_amend == true
   self.normal_queue_opts = opts.panel_normal_queue_opts or (self.file_queue and self.file_queue.normal_opts)
   self.return_to = opts.return_to
+  self.preserve_left_buffer_lines = self.left.editable ~= nil
   self.preserve_right_buffer_lines = self.right.editable ~= nil
   self.suppress_right_context_highlights = self.right.editable ~= nil
 
@@ -171,14 +227,18 @@ function Session.start(sources, config, opts)
       no_initial_selection = not self.panel_initial_selection,
     })
   end
+  local walk = self.file_queue and self.file_queue.log_walk
+  if self:docks_log() and not walk.dock_hidden then
+    self:show_log_dock()
+  end
   self:precompute_connector_core_width()
   self:render()
   self:setup_autocmds()
   self:setup_keymaps()
   if self.file_queue and #(self.file_queue.entries or {}) > 1 then
-    -- Warm the next file once the first paint (and the editor's own
-    -- FileType/LSP work) has had its turn, so the first ]f is instant too.
-    queue_host.prefetch_neighbors(self, self.file_queue_index, 120)
+    -- Warm the next files right after first paint so the very first `j` or `]f`
+    -- is already a cache hit.
+    queue_host.prefetch_neighbors(self, self.file_queue_index, 20)
   end
 
   if self.current_chunk > 0 then
@@ -209,10 +269,12 @@ function Session.start(sources, config, opts)
             sync_gutters = in_open_viewport,
             render_chrome = true,
           })
+          self:note_chunk_anchor()
         end
       end
     end)
   end
+  self:note_chunk_anchor()
 
   return self
 end
@@ -282,29 +344,60 @@ function Session:render_overviews()
   local right_height = math.max(1, nvim.get_window_height(self.right_win))
   local left_cursor = vim.api.nvim_win_is_valid(self.left_win) and vim.api.nvim_win_get_cursor(self.left_win)[1] or 1
   local right_cursor = vim.api.nvim_win_is_valid(self.right_win) and vim.api.nvim_win_get_cursor(self.right_win)[1] or 1
+  local left_topline = vim.api.nvim_win_is_valid(self.left_win) and nvim.get_win_view_topline(self.left_win) or 1
+  local right_topline = vim.api.nvim_win_is_valid(self.right_win) and nvim.get_win_view_topline(self.right_win) or 1
 
   set_buffer_options(self.left_overview_buf, { modifiable = true })
   set_buffer_options(self.right_overview_buf, { modifiable = true })
-  overview.render_side_with_marks(
+  local use_kitty_mm = self.connector_renderer == "kitty"
+  local left_ok = use_kitty_mm and overview.render_side_kitty(
+    self,
+    "overview_left",
     self.left_overview_buf,
     self.overview_ns,
     self:overview_marks("left"),
     #((self.view or {}).left or {}),
     left_height,
+    left_topline,
     left_cursor,
-    self.current_chunk,
     self.config
   )
-  overview.render_side_with_marks(
+  if not left_ok then
+    overview.render_side_with_marks(
+      self.left_overview_buf,
+      self.overview_ns,
+      self:overview_marks("left"),
+      #((self.view or {}).left or {}),
+      left_height,
+      left_cursor,
+      self.current_chunk,
+      self.config
+    )
+  end
+  local right_ok = use_kitty_mm and overview.render_side_kitty(
+    self,
+    "overview_right",
     self.right_overview_buf,
     self.overview_ns,
     self:overview_marks("right"),
     #((self.view or {}).right or {}),
     right_height,
+    right_topline,
     right_cursor,
-    self.current_chunk,
     self.config
   )
+  if not right_ok then
+    overview.render_side_with_marks(
+      self.right_overview_buf,
+      self.overview_ns,
+      self:overview_marks("right"),
+      #((self.view or {}).right or {}),
+      right_height,
+      right_cursor,
+      self.current_chunk,
+      self.config
+    )
+  end
   set_buffer_options(self.left_overview_buf, { modifiable = false })
   set_buffer_options(self.right_overview_buf, { modifiable = false })
 end
@@ -335,6 +428,17 @@ function Session:setup_autocmds()
     end,
   })
 
+  if self:follows_quickfix() then
+    quickfix.watch(self, augroup, {
+      panes = function()
+        return self:pane_buffers()
+      end,
+      follow = function(entry, items, idx, context)
+        self:follow_quickfix_entry(entry, items, idx, context)
+      end,
+    })
+  end
+
   -- Diagnostics arriving (or clearing) after the initial render toggle the
   -- editable pane's sign column: the band-colored sign fills must be
   -- (re)painted, and the viewport dedupe key would otherwise skip the
@@ -343,7 +447,7 @@ function Session:setup_autocmds()
   vim.api.nvim_create_autocmd("DiagnosticChanged", {
     group = augroup,
     callback = function(event)
-      if self.disposed or event.buf ~= self.right_buf then
+      if self.disposed or (event.buf ~= self.right_buf and event.buf ~= self.left_buf) then
         return
       end
       -- Band rows mirror diagnostic glyphs in the sign column, so any
@@ -398,6 +502,9 @@ function Session:setup_autocmds()
       end
       local win = vim.api.nvim_get_current_win()
       if win == self.left_win then
+        if self.left and self.left.editable then
+          document.ensure_language_features(self.left_buf, self.left.filetype)
+        end
         self.last_source_win = self.left_win
         self.last_source_side = "left"
       elseif win == self.right_win then
@@ -467,23 +574,37 @@ function Session:setup_autocmds()
     callback = on_height_change,
   })
 
+  local function is_static_win(win)
+    return win == self.left_header_win
+      or win == self.center_header_win
+      or win == self.right_header_win
+      or win == self.left_overview_win
+      or win == self.right_overview_win
+  end
+
+  layout.keep_helpers_unbound(augroup, function(win)
+    return is_static_win(win)
+      or win == self.left_num_win
+      or win == self.connector_win
+      or win == self.right_num_win
+  end)
+
   vim.api.nvim_create_autocmd("WinScrolled", {
     group = augroup,
     callback = function(event)
       if self.syncing_scroll or self.rendering_viewport or self.disposed then
         return
       end
-      -- WinScrolled delivers the scrolled window ID via <amatch>.
-      local win = tonumber(event.match)
-      if win == self.left_header_win
-          or win == self.center_header_win
-          or win == self.right_header_win
-          or win == self.left_overview_win
-          or win == self.right_overview_win then
-        return
+      -- Headers and overviews never scroll with the panes; any other window
+      -- in the event (not only <amatch>, its first) moves the view.
+      for _, win in ipairs(nvim.scrolled_wins(event)) do
+        if not is_static_win(win) then
+          self:follow_scroll_lock()
+          self:sync_gutter_viewports()
+          self:request_viewport_rerender()
+          return
+        end
       end
-      self:sync_gutter_viewports()
-      self:request_viewport_rerender()
     end,
   })
 
@@ -538,68 +659,108 @@ function Session:setup_autocmds()
     group = augroup,
     callback = reassert_source_maps,
   })
+  vim.api.nvim_create_autocmd("WinEnter", {
+    group = augroup,
+    callback = function()
+      if self.disposed or self.replacing_sources or self.materializing_editable then
+        return
+      end
+      local win = vim.api.nvim_get_current_win()
+      if (win == self.left_win and self.left and self.left.editable and self.left.editable.deferred)
+          or (win == self.right_win and self.right and self.right.editable and self.right.editable.deferred) then
+        self:materialize_editable_buffers()
+      end
+    end,
+  })
 
-  if self.right and self.right.editable then
-    vim.api.nvim_create_autocmd("BufEnter", {
-      group = augroup,
-      buffer = self.right_buf,
-      callback = function()
-        if self.disposed then
-          return
-        end
-        document.ensure_language_features(self.right_buf, self.right.filetype)
-      end,
-    })
-    vim.api.nvim_create_autocmd("TextChanged", {
-      group = augroup,
-      buffer = self.right_buf,
-      callback = function()
-        if self.disposed then
-          return
-        end
-        -- Undo records the post-undo changedtick; only suppress TextChanged
-        -- when the tick still matches (if TextChanged never fires, a later
-        -- real edit has a new tick and must not be swallowed).
-        local suppress_tick = self.suppress_editable_textchanged_tick
-        if suppress_tick ~= nil then
-          self.suppress_editable_textchanged_tick = nil
-          if vim.api.nvim_buf_get_changedtick(self.right_buf) == suppress_tick then
+  for _, side in ipairs({ "left", "right" }) do
+    local source = self[side]
+    local bufnr = self[side .. "_buf"]
+    if source and source.editable then
+      vim.api.nvim_create_autocmd("BufEnter", {
+        group = augroup,
+        buffer = bufnr,
+        callback = function()
+          if not self.disposed then
+            document.ensure_language_features(bufnr, source.filetype)
+          end
+        end,
+      })
+      vim.api.nvim_create_autocmd("TextChanged", {
+        group = augroup,
+        buffer = bufnr,
+        callback = function()
+          if self.disposed then
             return
           end
-        end
-        self:request_editable_right_refresh()
-      end,
-    })
-    vim.api.nvim_create_autocmd("TextChangedI", {
-      group = augroup,
-      buffer = self.right_buf,
-      callback = function()
-        if self.disposed then
-          return
-        end
-        document.refresh_source_from_editable(self.right)
-      end,
-    })
-    vim.api.nvim_create_autocmd("InsertLeave", {
-      group = augroup,
-      buffer = self.right_buf,
-      callback = function()
-        if self.disposed then
-          return
-        end
-        self:request_editable_right_refresh()
-      end,
-    })
-    vim.api.nvim_create_autocmd("BufWritePost", {
-      group = augroup,
-      buffer = self.right_buf,
-      callback = function()
-        if self.disposed then
-          return
-        end
-        self:request_editable_right_refresh()
-      end,
-    })
+          -- Undo/redo of a hunk action brings its 'endofline' change along.
+          document.sync_eol_state(self[side] and self[side].editable, bufnr)
+
+          -- Undo records the post-undo changedtick; only suppress TextChanged
+          -- when the tick still matches (if TextChanged never fires, a later
+          -- real edit has a new tick and must not be swallowed).
+          local ticks = self.suppress_editable_textchanged_ticks or {}
+          local suppress_tick = ticks[side]
+          if suppress_tick ~= nil then
+            ticks[side] = nil
+            if vim.api.nvim_buf_get_changedtick(bufnr) == suppress_tick then
+              return
+            end
+          end
+          self:request_editable_side_refresh(side)
+        end,
+      })
+      vim.api.nvim_create_autocmd("TextChangedI", {
+        group = augroup,
+        buffer = bufnr,
+        callback = function()
+          if not self.disposed then
+            document.refresh_source_from_editable(source)
+          end
+        end,
+      })
+      vim.api.nvim_create_autocmd("InsertLeave", {
+        group = augroup,
+        buffer = bufnr,
+        callback = function()
+          if not self.disposed then
+            self:request_editable_side_refresh(side)
+          end
+        end,
+      })
+      vim.api.nvim_create_autocmd("BufWritePost", {
+        group = augroup,
+        buffer = bufnr,
+        callback = function()
+          if self.disposed then
+            return
+          end
+
+          document.update_disk_snapshot(self[side] and self[side].editable)
+          -- A side showing the file on disk (:DiffBanditOrig) is stale now.
+          self.reload_disk_sources = true
+          self:request_editable_side_refresh(side)
+        end,
+      })
+      -- :e, :checktime and autoread re-read the file: the buffer matches disk
+      -- again, so hunk actions may land on it. The read also resets
+      -- 'endofline' from the file, so earlier hunk-action records are void.
+      vim.api.nvim_create_autocmd("BufReadPost", {
+        group = augroup,
+        buffer = bufnr,
+        callback = function()
+          local editable = self[side] and self[side].editable
+          if self.disposed or not editable then
+            return
+          end
+          document.update_disk_snapshot(editable)
+          editable.eol_changes = nil
+          actions.note_buffer_reload(self, bufnr)
+          self.reload_disk_sources = true
+          self:refresh_editable_side(side)
+        end,
+      })
+    end
   end
 end
 
@@ -616,8 +777,17 @@ function Session:setup_keymaps()
       map(buf, lhs, fallback, "Staging and actions", desc)
     end
   end
+  -- Visual-mode action on the selected lines; leaves visual mode first.
+  local function visual_map(buf, lhs, fn, desc)
+    self:set_buffer_keymap("x", buf, lhs, function()
+      local first, last = vim.fn.line("v"), vim.fn.line(".")
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "nx", false)
+      fn(math.min(first, last), math.max(first, last))
+    end, keyhelp.opts(buf, "Staging and actions", desc, opts))
+  end
   local navigation = self.config.navigation or {}
   local document_keys = navigation.document_keys or {}
+  local hunk_keys = navigation.hunk_keys or {}
   local git_keys = config_mod.section(self.config, "git", "file_keys")
   local log_keys = config_mod.section(self.config, "git", "log_keys")
   local log_walk = self.file_queue and self.file_queue.log_walk
@@ -636,12 +806,16 @@ function Session:setup_keymaps()
         self:close()
       end, "General", "Close this view")
     end
-    map(buf, "]c", function()
-      self:goto_next_chunk()
-    end, "Hunks", "Next hunk")
-    map(buf, "[c", function()
-      self:goto_prev_chunk()
-    end, "Hunks", "Previous hunk")
+    if hunk_keys.next then
+      map(buf, hunk_keys.next, function()
+        self:goto_next_chunk()
+      end, "Hunks", "Next hunk")
+    end
+    if hunk_keys.prev then
+      map(buf, hunk_keys.prev, function()
+        self:goto_prev_chunk()
+      end, "Hunks", "Previous hunk")
+    end
     if document_keys.top then
       map(buf, document_keys.top, function()
         self:goto_document_edge("top")
@@ -651,6 +825,18 @@ function Session:setup_keymaps()
       map(buf, document_keys.bottom, function()
         self:goto_document_edge("bottom")
       end, "Navigation", "Align both panes to the bottom")
+    end
+    if navigation.open_file_key then
+      local open_key = navigation.open_file_key
+      map(buf, open_key, function()
+        -- The pane may be the file's own buffer, shown in other tabs too:
+        -- there the key keeps its usual meaning.
+        if vim.api.nvim_get_current_tabpage() ~= self.tabpage then
+          vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(open_key, true, false, true), "n", false)
+          return
+        end
+        self:open_file()
+      end, "Files", "Open the file in a new tab at the cursor line")
     end
     if navigation.snap_key then
       map(buf, navigation.snap_key, function()
@@ -677,6 +863,11 @@ function Session:setup_keymaps()
         require("diffbandit").git_log_step(self, -1)
       end, "Commits", "Previous commit in the log (newer)")
     end
+    if log_walk and log_walk.browser and log_keys.toggle_dock then
+      map(buf, log_keys.toggle_dock, function()
+        self:toggle_log_dock()
+      end, "Commits", "Show or hide the Git log")
+    end
     if action_keys.toggle_stage then
       action_map(buf, action_keys.toggle_stage, "DiffBanditToggleStageHunk", function()
         self:toggle_stage_hunk()
@@ -692,8 +883,34 @@ function Session:setup_keymaps()
         self:apply_right_hunk()
       end, "Copy the right side of the hunk to the left")
     end
+    -- Editable diffs only: the same keys on a visual selection apply every
+    -- hunk it touches.
+    local source_pane = buf == self.left_buf or buf == self.right_buf
+    if source_pane and not is_git and action_keys.apply_left and self.right and self.right.editable then
+      visual_map(buf, action_keys.apply_left, function(first, last)
+        self:apply_left_range(first, last)
+      end, "Copy the left side of every selected hunk to the right")
+    end
+    if source_pane and not is_git and action_keys.apply_right and self.left and self.left.editable then
+      visual_map(buf, action_keys.apply_right, function(first, last)
+        self:apply_right_range(first, last)
+      end, "Copy the right side of every selected hunk to the left")
+    end
+    -- Editable diffs only (jj split / squash -i): keep the active hunk's
+    -- change and take the other side for every other hunk.
+    if action_keys.apply_left_others and not is_git and self.right and self.right.editable then
+      action_map(buf, action_keys.apply_left_others, "DiffBanditApplyLeftOthers", function()
+        self:apply_left_others()
+      end, "Copy the left side to every other hunk (keep only this one on the right)")
+    end
+    if action_keys.apply_right_others and not is_git and self.left and self.left.editable then
+      action_map(buf, action_keys.apply_right_others, "DiffBanditApplyRightOthers", function()
+        self:apply_right_others()
+      end, "Copy the right side to every other hunk (keep only this one on the left)")
+    end
     if action_keys.undo then
-      if buf == self.right_buf and self.right and self.right.editable then
+      if (buf == self.right_buf and self.right and self.right.editable)
+          or (buf == self.left_buf and self.left and self.left.editable) then
         map(buf, action_keys.undo, function()
           self:undo_edit_or_action()
         end, "Staging and actions", "Undo the last edit or hunk action")
@@ -717,11 +934,18 @@ function Session:setup_keymaps()
       end, "Panel", "Open or focus the commit panel")
     end
   end
-  if is_git and panel_keys.toggle_panel then
+  if log_walk and log_walk.browser and log_keys.focus_dock then
+    for _, buf in ipairs({ self.left_buf, self.right_buf }) do
+      map(buf, log_keys.focus_dock, function()
+        self:focus_log_dock()
+      end, "Commits", "Focus the Git log (opening it if hidden)")
+    end
+  end
+  if has_panel_queue(self.file_queue) and panel_keys.toggle_panel then
     for _, buf in ipairs({ self.left_buf, self.right_buf }) do
       map(buf, panel_keys.toggle_panel, function()
         self:toggle_commit_panel()
-      end, "Panel", "Show or hide the commit panel")
+      end, "Panel", "Show or hide the file panel")
     end
     self:map_panel_toggle()
   end
@@ -735,6 +959,9 @@ function Session:setup_keymaps()
       vim.api.nvim_set_current_win(self.left_win)
     end
   end, "Navigation", "Go to the left pane")
+  if self.pr_review and type(self.pr_review.bind_diff_keys) == "function" then
+    self.pr_review:bind_diff_keys(self)
+  end
   keymaps.reassert_later(self, { self.left_buf, self.right_buf })
 end
 
@@ -750,6 +977,9 @@ function Session:key_help_notes()
     rows[#rows + 1] = { keys = "h3/5", desc = "Hunk 3 of 5 (h-/5: cursor is between hunks)" }
     rows[#rows + 1] = { keys = "M A D R ??", desc = "Git status of this file (?? untracked)" }
     rows[#rows + 1] = { keys = "1/5", desc = "Hunks of this file that are staged" }
+  elseif self.file_queue and self.file_queue.kind == "custom" then
+    rows[#rows + 1] = { keys = "2/6", desc = "File 2 of 6 in the queue" }
+    rows[#rows + 1] = { keys = "h3/5", desc = "Hunk 3 of 5 (h-/5: cursor is between hunks)" }
   else
     rows[#rows + 1] = { keys = "h3/5", desc = "Hunk 3 of 5 (h-/5: cursor is between hunks)" }
   end
@@ -761,6 +991,7 @@ function Session:show_key_help()
     title = "Diff",
     notes = self:key_help_notes(),
     help_key = (self.config.navigation or {}).help_key,
+    close_key = config_mod.close_key(self.config) or false,
   })
 end
 
@@ -818,6 +1049,9 @@ function Session:request_viewport_rerender()
   local delay = tonumber(config_mod.section(self.config, "ui").scroll_debounce_ms) or 16
   ui.schedule_once(self, "viewport_rerender_scheduled", function()
     self:rerender_for_viewport()
+    if self.connector_renderer == "kitty" then
+      self:request_overview_render()
+    end
   end, delay)
 end
 
@@ -836,18 +1070,29 @@ function Session:request_overview_render()
   end, delay)
 end
 
--- Immediate re-diff after editable right text changed (also used after undo).
-function Session:refresh_editable_right()
-  if self.disposed or not (self.right and self.right.editable) then
+-- Immediate re-diff after an editable side's text changed (also used after
+-- undo). request_editable_side_refresh() is the debounced form for typing.
+function Session:refresh_editable_side(side)
+  local source = self[side]
+  if self.disposed or not (source and source.editable) then
     return
   end
+
   -- Cancel any armed debounce so the deferred callback does not re-diff again.
-  ui.cancel_schedule_once(self, "editable_right_refresh_scheduled")
-  document.refresh_source_from_editable(self.right)
-  self:replace_sources({
-    left = self.left,
-    right = self.right,
-  }, {
+  ui.cancel_schedule_once(self, "editable_" .. side .. "_refresh_scheduled")
+  document.sync_eol_state(source.editable, self[side .. "_buf"])
+  document.refresh_source_from_editable(source)
+  local sources = { left = self.left, right = self.right }
+  if self.reload_disk_sources then
+    self.reload_disk_sources = nil
+    for _, other in ipairs({ "left", "right" }) do
+      local current = sources[other]
+      if current.reload and not current.editable then
+        sources[other] = current.reload() or current
+      end
+    end
+  end
+  self:replace_sources(sources, {
     preserve_view = true,
     chunk_position = "preserve",
     preferred_chunk = self.current_chunk,
@@ -855,22 +1100,213 @@ function Session:refresh_editable_right()
   })
 end
 
--- Debounced re-diff for typing (TextChanged). Undo / InsertLeave can call
--- refresh_editable_right() for an immediate model rebuild.
-function Session:request_editable_right_refresh()
-  if self.disposed or not (self.right and self.right.editable) then
+function Session:refresh_editable_right()
+  return self:refresh_editable_side("right")
+end
+
+function Session:request_editable_side_refresh(side)
+  local source = self[side]
+  if self.disposed or not (source and source.editable) then
     return
   end
+
   local ui_cfg = config_mod.section(self.config, "ui")
-  local delay = tonumber(ui_cfg.edit_refresh_debounce_ms)
-  if delay == nil then
-    delay = 150
-  end
+  local delay = tonumber(ui_cfg.edit_refresh_debounce_ms) or 150
   -- Restart the timer on each keystroke so a sustained edit burst only
   -- re-diffs after idle (schedule_once would fire mid-stream).
-  ui.reschedule_once(self, "editable_right_refresh_scheduled", function()
-    self:refresh_editable_right()
+  ui.reschedule_once(self, "editable_" .. side .. "_refresh_scheduled", function()
+    self:refresh_editable_side(side)
   end, delay)
+end
+
+function Session:request_editable_right_refresh()
+  return self:request_editable_side_refresh("right")
+end
+
+-- Validated topline of a source pane (line("w0") settles a pending scroll).
+local function pane_topline(win)
+  if not (win and vim.api.nvim_win_is_valid(win)) then
+    return nil
+  end
+  local ok, top = pcall(vim.api.nvim_win_call, win, function()
+    return vim.fn.line("w0")
+  end)
+  return ok and top or nil
+end
+
+-- Validated leftcol of a source pane (winsaveview settles the cursor first).
+local function pane_leftcol(win)
+  if not (win and vim.api.nvim_win_is_valid(win)) then
+    return nil
+  end
+  local ok, view = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
+  return ok and view and view.leftcol or nil
+end
+
+--- Remember where the source panes sit. DiffBandit's own placements call this
+--- so the scroll lock follows only what the user scrolls afterwards.
+function Session:note_pane_views()
+  self.locked_toplines = {
+    left = pane_topline(self.left_win),
+    right = pane_topline(self.right_win),
+  }
+  self.locked_leftcols = {
+    left = pane_leftcol(self.left_win),
+    right = pane_leftcol(self.right_win),
+  }
+end
+
+-- Scroll `win` sideways to `leftcol`. Neovim keeps the cursor on screen, so a
+-- leftcol past the end of the cursor's line snaps back (native 'scrollopt'
+-- "hor" does the same). Like zl/zh, the cursor moves instead: into the new
+-- columns, and onto the nearest visible line long enough to reach them. With
+-- no such line in view the pane goes as far as its cursor line allows.
+local function scroll_pane_sideways(win, leftcol)
+  if vim.wo[win].wrap then
+    return
+  end
+  pcall(vim.api.nvim_win_call, win, function()
+    local view = vim.fn.winsaveview()
+    if view.leftcol == leftcol then
+      return
+    end
+    local info = vim.fn.getwininfo(win)[1]
+    local width = math.max(1, vim.api.nvim_win_get_width(win) - (info and info.textoff or 0))
+    local so = vim.wo[win].sidescrolloff
+    if so < 0 then
+      so = vim.go.sidescrolloff
+    end
+    so = math.min(so, math.floor((width - 1) / 2))
+    -- Screen columns the cursor may sit in (1-based virtual columns).
+    local lo = leftcol > 0 and leftcol + 1 + so or 1
+    local hi = leftcol + width - so
+    local function reaches(lnum)
+      return vim.fn.virtcol({ lnum, "$" }) - 1 >= lo
+    end
+    local lnum = view.lnum
+    if not reaches(lnum) then
+      local top, bot = vim.fn.line("w0"), vim.fn.line("w$")
+      for dist = 1, math.max(lnum - top, bot - lnum) do
+        if lnum - dist >= top and reaches(lnum - dist) then
+          lnum = lnum - dist
+          break
+        end
+        if lnum + dist <= bot and reaches(lnum + dist) then
+          lnum = lnum + dist
+          break
+        end
+      end
+    end
+    local vcol = vim.fn.virtcol({ lnum, view.col + 1 })
+    if lnum ~= view.lnum then
+      vcol = view.curswant + 1
+    end
+    vcol = math.max(lo, math.min(hi, vcol))
+    local col = math.max(1, vim.fn.virtcol2col(0, lnum, vcol))
+    vim.fn.winrestview({ lnum = lnum, col = col - 1, curswant = vcol - 1, leftcol = leftcol, topline = view.topline })
+  end)
+end
+
+-- Scroll `win` by `delta` lines the way <C-e>/<C-y> would, so its cursor and
+-- 'scrolloff' behave as in a native scroll. 'smoothscroll' counts screen rows;
+-- the lock moves whole lines.
+local function scroll_pane(win, delta)
+  pcall(vim.api.nvim_win_call, win, function()
+    local smooth = vim.wo[win].smoothscroll
+    if smooth then
+      vim.cmd("noautocmd setlocal nosmoothscroll")
+    end
+    local key = delta > 0 and "\5" or "\25"
+    pcall(vim.cmd, "normal! " .. math.abs(delta) .. key)
+    if smooth then
+      vim.cmd("noautocmd setlocal smoothscroll")
+    end
+  end)
+end
+
+-- Counterpart of a topline row, through the current view. Rows past the
+-- document (scroll padding) continue one for one from its last row.
+local function lock_counterpart(self, side, row)
+  local view = self.view
+  if not (view and view.line_meta) then
+    return row
+  end
+  local cache = self.scroll_lock_maps
+  if not cache or cache.view ~= view then
+    cache = { view = view }
+    self.scroll_lock_maps = cache
+  end
+  local rows = cache[side]
+  if not rows then
+    rows = view_builder.counterpart_rows(view.line_meta, side)
+    cache[side] = rows
+  end
+  local last = #(view[side] or {})
+  if last == 0 then
+    return row
+  end
+  if row > last then
+    return (rows[last] or last) + (row - last)
+  end
+  return rows[row] or row
+end
+
+--- Scroll lock (ui.scroll_lock): when the user scrolls one source pane, the
+--- other follows through the diff. Across unchanged text both move together;
+--- while one pane scrolls through an added or deleted block, the other holds
+--- at the block's origin. DiffBandit's placements (navigation, snaps,
+--- refreshes) set both panes, and the lock keeps the offset they leave.
+--- The horizontal lock runs here too, independent of ui.scroll_lock.
+function Session:follow_scroll_lock()
+  local before = self.locked_toplines
+  local left, right = pane_topline(self.left_win), pane_topline(self.right_win)
+  if not (left and right) then
+    return
+  end
+  if config_mod.section(self.config, "ui").scroll_lock ~= false and before and before.left and before.right then
+    local left_delta, right_delta = left - before.left, right - before.right
+    local follower, delta
+    if left_delta ~= 0 and right_delta == 0 then
+      follower = self.right_win
+      delta = lock_counterpart(self, "left", left) - lock_counterpart(self, "left", before.left)
+    elseif right_delta ~= 0 and left_delta == 0 then
+      follower = self.left_win
+      delta = lock_counterpart(self, "right", right) - lock_counterpart(self, "right", before.right)
+    end
+    if follower and delta ~= 0 then
+      self.syncing_scroll = true
+      scroll_pane(follower, delta)
+      self.syncing_scroll = false
+    end
+  end
+  self:follow_horizontal_scroll_lock()
+  self:note_pane_views()
+end
+
+--- Horizontal scroll lock (ui.horizontal_scroll_lock): when the user scrolls
+--- one source pane sideways (zl, zh, zs, or the cursor running off the edge),
+--- the other pane shows the same columns. A pane with 'wrap' never scrolls
+--- sideways and is left alone.
+function Session:follow_horizontal_scroll_lock()
+  if config_mod.section(self.config, "ui").horizontal_scroll_lock == false then
+    return
+  end
+  local before = self.locked_leftcols
+  local left, right = pane_leftcol(self.left_win), pane_leftcol(self.right_win)
+  if not (left and right and before and before.left and before.right) then
+    return
+  end
+  local follower, leftcol
+  if left ~= before.left and right == before.right then
+    follower, leftcol = self.right_win, left
+  elseif right ~= before.right and left == before.left then
+    follower, leftcol = self.left_win, right
+  end
+  if follower then
+    self.syncing_scroll = true
+    scroll_pane_sideways(follower, leftcol)
+    self.syncing_scroll = false
+  end
 end
 
 local function apply_viewport_toplines(self, left_topline, right_topline, opts)
@@ -880,6 +1316,7 @@ local function apply_viewport_toplines(self, left_topline, right_topline, opts)
   set_win_view_topline(self.left_num_win, left_row, opts)
   set_win_view_topline(self.right_num_win, right_row, opts)
   set_win_view_topline(self.connector_win, left_row, opts)
+  self:note_pane_views()
 end
 
 function Session:set_viewport_toplines(left_topline, right_topline)
@@ -1075,6 +1512,16 @@ function Session:snap_to_cursor()
   end
 end
 
+-- navigation.open_file_key: the file under the cursor in a tab of its own.
+function Session:open_file()
+  return open_file.open_at_cursor(self)
+end
+
+-- The same from the commit panel: at the active hunk, else the first one.
+function Session:open_file_at_hunk()
+  return open_file.open_at_hunk(self)
+end
+
 function Session:goto_document_edge(edge)
   self:reset_pending_file_boundary()
   self.chunk_not_reached = false
@@ -1115,6 +1562,7 @@ function Session:goto_document_edge(edge)
   elseif self.last_source_win and vim.api.nvim_win_is_valid(self.last_source_win) then
     pcall(vim.api.nvim_set_current_win, self.last_source_win)
   end
+  self:note_chunk_anchor()
 end
 
 -- Remove DiffBandit paint marks from a buffer that may outlive the session
@@ -1157,6 +1605,37 @@ function Session:header_pane(win)
   return nil
 end
 
+local function restore_borrowed_bufhidden(editable, tabpage)
+  if not editable or editable.saved_bufhidden == nil then
+    return
+  end
+
+  local buf = editable.bufnr
+  local function restore()
+    if vim.api.nvim_buf_is_valid(buf)
+        and vim.bo[buf].bufhidden == "hide"
+        and not require("diffbandit").owns_buffer(buf) then
+      vim.bo[buf].bufhidden = editable.saved_bufhidden
+    end
+  end
+
+  local windows = vim.fn.win_findbuf(buf)
+  for _, win in ipairs(windows) do
+    if vim.api.nvim_win_get_tabpage(win) ~= tabpage then
+      restore()
+      return
+    end
+  end
+
+  -- A scratch pane can trigger disposal before the source windows close.
+  -- Keep the last window from unloading or wiping the borrowed buffer.
+  if #windows > 0 then
+    vim.schedule(restore)
+  else
+    restore()
+  end
+end
+
 function Session:dispose()
   if self.disposed then
     return
@@ -1168,17 +1647,210 @@ function Session:dispose()
   panel_mod.delete_buffers(self)
   -- Editable right reuses the user's buffer; without this, band/intraline
   -- extmarks stay visible after q returns to that buffer (issue #5).
+  self:clear_buffer_paint_namespaces(self.left_buf)
   self:clear_buffer_paint_namespaces(self.right_buf)
+  document.cleanup_created_buffer(self.left and self.left.editable)
   document.cleanup_created_buffer(self.right and self.right.editable)
+  restore_borrowed_bufhidden(self.left and self.left.editable, self.tabpage)
+  restore_borrowed_bufhidden(self.right and self.right.editable, self.tabpage)
   state.unregister(self.tabpage)
   if self.autocmd_group then
     pcall(vim.api.nvim_del_augroup_by_id, self.autocmd_group)
     self.autocmd_group = nil
   end
+  -- Scratch panes kept alive for quickfix jumps (see source_scratch_bufhidden).
+  if self:follows_quickfix() then
+    local scratch = {}
+    if not is_active_editable(self.left) then
+      scratch[#scratch + 1] = self.left_buf
+    end
+    if not is_active_editable(self.right) then
+      scratch[#scratch + 1] = self.right_buf
+    end
+    for _, buf in ipairs(scratch) do
+      if buf and vim.api.nvim_buf_is_valid(buf) then
+        if #vim.fn.win_findbuf(buf) == 0 then
+          pcall(vim.api.nvim_buf_delete, buf, { force = true })
+        else
+          pcall(vim.api.nvim_set_option_value, "bufhidden", "wipe", { buf = buf })
+        end
+      end
+    end
+  end
+  events.emit("DiffBanditSessionClose", events.close_data(self))
+end
+
+-- Repository views follow the quickfix list; a plain two-file diff has no other
+-- files to move to.
+-- Quickfix entries (fugitive's) name git revisions; jj queues, which also
+-- carry kind = "git", have nothing to match them against.
+function Session:follows_quickfix()
+  local queue = self.file_queue
+  return queue ~= nil and queue.kind == "git" and (queue.vcs or "git") == "git"
+end
+
+function Session:pane_buffers()
+  local panes = {
+    { self.left_win, self.left_buf },
+    { self.right_win, self.right_buf },
+  }
+  if self.panel then
+    panes[#panes + 1] = { self.panel.nav_win, self.panel.nav_buf }
+    panes[#panes + 1] = { self.panel.commit_win, self.panel.commit_buf }
+  end
+  return panes
+end
+
+-- The chunk nearest a line of the right side. Unlike merge results, the right
+-- side holds the entry's real text, so quickfix line numbers are meaningful.
+function Session:chunk_for_right_line(line)
+  local best, best_distance
+  for index, chunk in ipairs(self.view.chunks) do
+    local first = chunk.right.start
+    local last = math.max(first, chunk.right.finish)
+    local distance = line < first and (first - line) or (line > last and (line - last) or 0)
+    if not best or distance < best_distance then
+      best, best_distance = index, distance
+    end
+  end
+  return best
+end
+
+local function queue_index(queue, rel)
+  for index, entry in ipairs(queue.entries or {}) do
+    if entry.path == rel then
+      return index
+    end
+  end
+  return nil
+end
+
+function Session:git_config()
+  return vim.tbl_extend("force", {}, self.config.git or {}, {
+    hex = (self.config.ui or {}).hex or {},
+  })
+end
+
+-- A queue with these options, narrowed to rel when the view shows one file.
+function Session:rebuild_queue(opts, rel)
+  local next_opts = vim.tbl_extend("force", {}, opts, { root = self.file_queue.root })
+  if opts.scope == "current" then
+    if not rel then
+      return nil
+    end
+    next_opts.path = git.abs_path(self.file_queue.root, rel)
+    next_opts.pathspecs = { rel }
+  end
+  return (git.queue(next_opts, self:git_config()))
+end
+
+local function shows_comparison(opts, comparison)
+  if (opts.mode or "unstaged") ~= comparison.mode then
+    return false
+  end
+  if comparison.mode == "all" then
+    return (opts.base or "HEAD") == comparison.base
+  end
+  if comparison.mode == "rev" then
+    return opts.base == comparison.base and opts.target == comparison.target
+  end
+  return true
+end
+
+-- The queue an entry calls for when this view's queue is the wrong one. Returns
+-- nil when the current queue is right; false when the entry needs a queue that
+-- has nothing to show.
+function Session:queue_for_entry(target, rel)
+  local queue = self.file_queue
+  local opts = queue.opts or {}
+  if target.commit then
+    local commit = opts.review and opts.review.commit
+    if commit and commit.hash == target.commit then
+      return nil
+    end
+    return git.commit_queue(queue.root, target.commit, {}, self:git_config()) or false
+  end
+  if target.comparison then
+    local next_opts = git.with_comparison(queue.root, opts, target.comparison)
+    if next_opts and not shows_comparison(opts, target.comparison) then
+      return self:rebuild_queue(next_opts, rel) or false
+    end
+  end
+  -- A current-file view lists one path, so another file needs its own queue.
+  if opts.scope == "current" and rel and not queue_index(queue, rel) then
+    return self:rebuild_queue(opts, rel) or false
+  end
+  return nil
+end
+
+function Session:follow_quickfix_entry(entry, _, idx, context)
+  local focus = vim.api.nvim_get_current_win()
+  local name = vim.api.nvim_buf_get_name(entry.bufnr)
+  local target = fugitive.entry_target(name, fugitive.context_item(context, idx))
+  local rel = name ~= "" and git.relpath(self.file_queue.root, name) or nil
+  if quickfix.restore_panes(self:pane_buffers()) then
+    session_layout.apply_source_window_options(self)
+  end
+
+  local function nothing_to_show()
+    self:sync_gutter_viewports()
+    nvim.notify_info(string.format("%s has no changes in this view", rel or target.commit or name))
+  end
+
+  local replacement = self:queue_for_entry(target, rel)
+  if replacement == false then
+    return nothing_to_show()
+  end
+  local queue = replacement or self.file_queue
+  local index = rel and queue_index(queue, rel)
+  if rel and not index then
+    return nothing_to_show()
+  end
+  local current = queue_host.current_entry(self)
+  if replacement or (rel and (not current or rel ~= current.path)) then
+    self.file_queue = queue
+    local queued = queue.entries[index or 1]
+    if queued.status == "U" or queued.kind == "unmerged" then
+      self:open_merge_file(index or 1, {})
+      return
+    end
+    if self.panel and self.panel.mode == "review" then
+      self.panel.details = panel_mod.review_details(queue)
+    end
+    if not self:goto_queue_file(index or 1, "top", {}) then
+      return
+    end
+    if replacement then
+      events.emit("DiffBanditQueueChanged", events.queue_data(self))
+    end
+  end
+  local chunk = self:chunk_for_right_line(math.max(entry.lnum, 1))
+  if chunk then
+    self:goto_chunk(chunk)
+  end
+  self:sync_gutter_viewports()
+  if vim.api.nvim_win_is_valid(focus) then
+    pcall(vim.api.nvim_set_current_win, focus)
+  end
+end
+
+-- Close this session's tab. The last tab cannot close, which happens when
+-- the review replaced the Git log that filled nvim (the launcher's log), so
+-- open an empty tab to land on first; the launcher then quits as usual.
+local function close_tab(tabpage)
+  pcall(vim.api.nvim_set_current_tabpage, tabpage)
+  if #vim.api.nvim_list_tabpages() == 1 then
+    vim.cmd("tabnew")
+    pcall(vim.api.nvim_set_current_tabpage, tabpage)
+  end
+  pcall(vim.cmd, "tabclose")
 end
 
 function Session:close()
   if self.disposed then
+    return
+  end
+  if type(self.before_close) == "function" and self.before_close(self) == false then
     return
   end
   local return_to = self.return_to
@@ -1186,8 +1858,7 @@ function Session:close()
     local parent_session = return_to.session
     local parent_tab = return_to.tabpage
     if self.tabpage and vim.api.nvim_tabpage_is_valid(self.tabpage) then
-      pcall(vim.api.nvim_set_current_tabpage, self.tabpage)
-      pcall(vim.cmd, "tabclose")
+      close_tab(self.tabpage)
     else
       self:dispose()
     end
@@ -1202,8 +1873,7 @@ function Session:close()
   end
   if vim.api.nvim_tabpage_is_valid(self.tabpage) then
     local current = vim.api.nvim_get_current_tabpage()
-    pcall(vim.api.nvim_set_current_tabpage, self.tabpage)
-    pcall(vim.cmd, "tabclose")
+    close_tab(self.tabpage)
     if vim.api.nvim_tabpage_is_valid(current) then
       pcall(vim.api.nvim_set_current_tabpage, current)
     end
@@ -1282,18 +1952,39 @@ local function clear_active_position(self)
   self:rerender_for_viewport()
 end
 
+function Session:has_deferred_editable()
+  return (self.left and self.left.editable and self.left.editable.deferred == true)
+    or (self.right and self.right.editable and self.right.editable.deferred == true)
+end
+
+function Session:materialize_editable_buffers()
+  if self.disposed or self.materializing_editable or not self:has_deferred_editable() then
+    return false
+  end
+  self.materializing_editable = true
+  local ok = pcall(function()
+    self:replace_sources({ left = self.left, right = self.right }, {
+      preserve_view = true,
+      chunk_position = "preserve",
+      defer_editable = false,
+    })
+  end)
+  self.materializing_editable = false
+  return ok
+end
+
 function Session:replace_sources(sources, opts)
   opts = opts or {}
   self:clear_keymaps()
-  if sources and sources.right and sources.right.editable then
-    local acquired, acquire_err = document.acquire_buffer(sources.right.editable)
-    if acquired then
-      document.refresh_source_from_editable(sources.right)
-    else
-      nvim.notify_warn(tostring(acquire_err))
-      sources.right.editable = nil
-    end
-  end
+  local old_left_editable = self.left and self.left.editable
+  local old_left_active = self.preserve_left_buffer_lines == true
+  local old_left_buf = self.left_buf
+  local old_right_editable = self.right and self.right.editable
+  local old_right_active = self.preserve_right_buffer_lines == true
+  local old_right_buf = self.right_buf
+  local defer = opts.defer_editable == true
+  prepare_editable_side(sources and sources.left, defer)
+  prepare_editable_side(sources and sources.right, defer)
   local preserve_view = opts.preserve_view == true
   local preserved_left_topline = preserve_view and get_win_view_topline(self.left_win) or nil
   local preserved_right_topline = preserve_view and get_win_view_topline(self.right_win) or nil
@@ -1313,7 +2004,9 @@ function Session:replace_sources(sources, opts)
     and self.hunks
     and self.view
   local same_document = same_live
-  if same_live and sources.right and sources.right.editable then
+  local has_editable_source = same_live
+    and ((sources.left and sources.left.editable) or (sources.right and sources.right.editable))
+  if has_editable_source then
     same_document = diff_document.same_identity(self, sources, self.config)
   end
   if same_document then
@@ -1332,15 +2025,45 @@ function Session:replace_sources(sources, opts)
   end
   self.chunk_not_reached = false
 
-  local old_right_editable = self.right and self.right.editable
-  local old_right_buf = self.right_buf
   local previous_replacing_sources = self.replacing_sources
   self.replacing_sources = true
   self.left = sources.left
   self.right = sources.right
-  self.preserve_right_buffer_lines = self.right.editable ~= nil
-  self.suppress_right_context_highlights = self.right.editable ~= nil
-  if self.right.editable and self.right.editable.bufnr and self.right.editable.bufnr ~= self.right_buf then
+  local new_left_active = is_active_editable(self.left)
+  local new_right_active = is_active_editable(self.right)
+  self.preserve_left_buffer_lines = new_left_active
+  self.preserve_right_buffer_lines = new_right_active
+  self.suppress_right_context_highlights = new_right_active
+
+  if new_left_active and self.left.editable.bufnr and self.left.editable.bufnr ~= self.left_buf then
+    self.left_buf = self.left.editable.bufnr
+    if self.left_win and vim.api.nvim_win_is_valid(self.left_win) then
+      vim.api.nvim_win_set_buf(self.left_win, self.left_buf)
+      session_layout.apply_left_source_window_options(self)
+    end
+  elseif not new_left_active and old_left_active then
+    self.left_buf = vim.api.nvim_create_buf(false, true)
+    set_buffer_options(self.left_buf, {
+      buftype = "nofile",
+      swapfile = false,
+      modifiable = false,
+    })
+    if self.left_win and vim.api.nvim_win_is_valid(self.left_win) then
+      vim.api.nvim_win_set_buf(self.left_win, self.left_buf)
+      session_layout.apply_left_source_window_options(self)
+    end
+    set_buffer_options(self.left_buf, { bufhidden = session_layout.source_scratch_bufhidden(self) })
+  end
+  if old_left_buf ~= self.left_buf then
+    self:clear_buffer_paint_namespaces(old_left_buf)
+    if old_left_active and old_left_editable ~= self.left.editable then
+      document.cleanup_created_buffer(old_left_editable)
+    elseif not old_left_active and vim.api.nvim_buf_is_valid(old_left_buf) then
+      pcall(vim.api.nvim_buf_delete, old_left_buf, { force = true })
+    end
+  end
+
+  if new_right_active and self.right.editable.bufnr and self.right.editable.bufnr ~= self.right_buf then
     self.right_buf = self.right.editable.bufnr
     if self.right_win and vim.api.nvim_win_is_valid(self.right_win) then
       vim.api.nvim_win_set_buf(self.right_win, self.right_buf)
@@ -1349,38 +2072,50 @@ function Session:replace_sources(sources, opts)
       -- screen rows from its gutters).
       session_layout.apply_right_source_window_options(self)
     end
-  elseif not self.right.editable and old_right_editable then
+  elseif not new_right_active and old_right_active then
     self.right_buf = vim.api.nvim_create_buf(false, true)
     set_buffer_options(self.right_buf, {
       buftype = "nofile",
       swapfile = false,
-      modifiable = true,
-      filetype = self.right.filetype,
+      modifiable = false,
     })
     if self.right_win and vim.api.nvim_win_is_valid(self.right_win) then
       vim.api.nvim_win_set_buf(self.right_win, self.right_buf)
       session_layout.apply_right_source_window_options(self)
     end
-    set_buffer_options(self.right_buf, { bufhidden = "wipe" })
+    set_buffer_options(self.right_buf, { bufhidden = session_layout.source_scratch_bufhidden(self) })
   end
   if old_right_buf ~= self.right_buf then
     -- Detached right buffers (esp. editable worktree files) must not keep
     -- DiffBandit band/sign marks after the session moves on.
     self:clear_buffer_paint_namespaces(old_right_buf)
-    document.cleanup_created_buffer(old_right_editable)
+    if old_right_active and old_right_editable ~= self.right.editable then
+      document.cleanup_created_buffer(old_right_editable)
+    elseif not old_right_active and vim.api.nvim_buf_is_valid(old_right_buf) then
+      -- A scratch pane kept alive for quickfix jumps no longer wipes itself.
+      pcall(vim.api.nvim_buf_delete, old_right_buf, { force = true })
+    end
   end
   session_layout.name_source_buffers(self)
   self.replacing_sources = previous_replacing_sources
-  apply_document_model(self, model, not same_document)
+  apply_document_model(self, model, not same_document or old_left_buf ~= self.left_buf or old_right_buf ~= self.right_buf)
   self.current_chunk = opts.chunk_position == "top" and 0 or (view.chunks[1] and 1 or 0)
   assign_pane_metrics(self, sources, view)
   self:reset_pending_file_boundary()
   self.staged_chunk_states = actions.staged_chunk_states(self)
 
-  set_buffer_options(self.left_buf, { filetype = self.left.filetype })
-  set_buffer_options(self.right_buf, { filetype = self.right.filetype, modifiable = true })
-  document.ensure_syntax_features(self.left_buf, self.left.filetype)
-  if self.right.editable then
+  set_buffer_options(self.left_buf, {
+    modifiable = new_left_active,
+  })
+  set_buffer_options(self.right_buf, {
+    modifiable = new_right_active,
+  })
+  if new_left_active then
+    document.ensure_language_features(self.left_buf, self.left.filetype)
+  else
+    document.ensure_syntax_features(self.left_buf, self.left.filetype)
+  end
+  if new_right_active then
     document.ensure_language_features(self.right_buf, self.right.filetype)
   else
     document.ensure_syntax_features(self.right_buf, self.right.filetype)
@@ -1460,6 +2195,7 @@ function Session:replace_sources(sources, opts)
   else
     self:clear_active_chunk()
   end
+  self:note_chunk_anchor()
 
   return true, nil
 end
@@ -1608,6 +2344,12 @@ function Session:highlight_active_chunk(chunk, opts)
     end
   end
 
+  -- The active tint reaches the connector's edge cells; carry it across the
+  -- separator bridges (a render repaints them itself afterwards).
+  if self.connector_renderer ~= "kitty" and not opts.skip_separator_bridge then
+    separator_bridge.paint(self)
+  end
+
   if opts.position_cursor ~= false then
     -- Position source cursors on real hunk content where possible, while
     -- keeping the opposite side on the contextual origin for pure add/delete hunks.
@@ -1619,6 +2361,7 @@ function Session:highlight_active_chunk(chunk, opts)
       vim.api.nvim_win_set_cursor(self.right_win, { right_cursor, 0 })
     end
     vim.api.nvim_win_set_cursor(self.connector_win, { chunk.display_start, 0 })
+    self:note_pane_views()
   end
   if opts.sync_gutters ~= false then
     self:sync_gutter_viewports()
@@ -1652,6 +2395,7 @@ function Session:goto_chunk(index)
     sync_gutters = false,
     render_chrome = true,
   })
+  self:note_chunk_anchor()
 end
 
 function Session:load_queue_sources(index, step)
@@ -1660,6 +2404,22 @@ end
 
 function Session:prefetch_queue_neighbors(index)
   queue_host.prefetch_neighbors(self, index)
+end
+
+-- True when two queue entries name the same file (renames included).
+local function same_queue_entry(a, b)
+  if a == nil or b == nil then
+    return a == b
+  end
+  return a.path == b.path and a.old_path == b.old_path
+end
+
+function Session:sync_emitted_file(next_entry)
+  if same_queue_entry(self.last_emitted_file, next_entry) then
+    return
+  end
+  self.last_emitted_file = entry_identity(next_entry)
+  events.emit("DiffBanditFileChanged", events.file_data(self))
 end
 
 function Session:goto_queue_file(index, chunk_position, opts)
@@ -1675,13 +2435,19 @@ function Session:goto_queue_file(index, chunk_position, opts)
 
   queue_host.set_index(self, resolved_index)
   local focused_win = opts.preserve_focus and vim.api.nvim_get_current_win() or nil
-  local ok, replace_err = self:replace_sources(sources, { chunk_position = chunk_position })
+  local ok, replace_err = self:replace_sources(sources, {
+    chunk_position = chunk_position,
+    defer_editable = opts.defer_editable,
+  })
   if not ok then
     nvim.notify_error(replace_err)
     return false
   end
+  -- Compare with the last emission: refresh and quickfix callers replace the
+  -- queue and index before navigating, so the current entry is not a baseline.
+  self:sync_emitted_file(queue_host.current_entry(self))
   actions.note_file_shown(self)
-  if self.panel and not opts.skip_panel_render then
+  if self.panel and (not opts.skip_panel_render or resolved_index ~= index) then
     panel_mod.render(self, resolved_index)
   end
   self:prefetch_queue_neighbors(resolved_index)
@@ -1765,7 +2531,7 @@ end
 
 function Session:refresh_git_queue(preferred_path, refresh_opts)
   refresh_opts = refresh_opts or {}
-  return panel_mod.refresh_git_queue(self, {
+  local ok = panel_mod.refresh_git_queue(self, {
     preferred_path = preferred_path,
     default_index = refresh_opts.default_index or 1,
     fallback_index = refresh_opts.fallback_index,
@@ -1775,6 +2541,8 @@ function Session:refresh_git_queue(preferred_path, refresh_opts)
         left = empty_git_source("No Git changes"),
         right = empty_git_source("No Git changes"),
       }, { chunk_position = "top" })
+      -- The active file went away; repeated empty refreshes stay silent.
+      session:sync_emitted_file(nil)
       if session.panel then
         panel_mod.render(session, nil, { refresh_stage_states = true, no_initial_selection = true })
       end
@@ -1812,6 +2580,12 @@ function Session:refresh_git_queue(preferred_path, refresh_opts)
       end
     end,
   })
+  if ok then
+    -- The queue was rebuilt: the file list may have changed (entries added,
+    -- dropped, or reordered) even when the file on screen stayed put.
+    events.emit("DiffBanditQueueChanged", events.queue_data(self))
+  end
+  return ok
 end
 
 function Session:set_amend_mode(enabled)
@@ -1828,6 +2602,8 @@ function Session:ensure_panel_buffers()
   end
   local nav_buf = vim.api.nvim_create_buf(false, true)
   local commit_buf = vim.api.nvim_create_buf(false, true)
+  local nav_prefix = self.panel_mode == "review" and "diffbandit-review-" or "diffbandit-changes-"
+  pcall(vim.api.nvim_buf_set_name, nav_buf, nav_prefix .. tostring(self.id))
   pcall(vim.api.nvim_buf_set_name, commit_buf, "diffbandit-commit-" .. tostring(self.id))
   set_buffer_options(nav_buf, {
     buftype = "nofile",
@@ -1848,12 +2624,21 @@ function Session:ensure_panel_buffers()
   self.panel.amend = self.panel.amend or false
   self.panel.mode = self.panel.mode or self.panel_mode or "commit"
   self.panel.details = self.panel.details or self.panel_details
+  self.panel.nav_only = self:docks_log()
+end
+
+-- True for a review opened from a Git log with the dock enabled: the docked
+-- log's detail pane shows the commit, so the panel shows only the files.
+function Session:docks_log()
+  local walk = self.file_queue and self.file_queue.log_walk
+  return (walk and walk.browser ~= nil
+    and config_mod.section(self.config, "git", "log").dock ~= false) and true or false
 end
 
 function Session:show_commit_panel(opts)
   opts = opts or {}
-  if not self.file_queue or self.file_queue.kind ~= "git" then
-    nvim.notify_info("commit panel is only available for Git diff sessions")
+  if not has_panel_queue(self.file_queue) then
+    nvim.notify_info("file panel is only available for multi-file diff sessions")
     return false
   end
   self:ensure_panel_buffers()
@@ -1882,12 +2667,15 @@ function Session:show_commit_panel(opts)
   self:map_panel_toggle()
   self:resize_layout()
   panel_mod.focus_nav(self)
+  if self.file_queue and #(self.file_queue.entries or {}) > 1 then
+    self:prefetch_queue_neighbors(self.file_queue_index or self.file_queue.index or 1)
+  end
   return true
 end
 
 function Session:focus_commit_panel_for_current_file()
-  if not self.file_queue or self.file_queue.kind ~= "git" then
-    nvim.notify_info("commit panel is only available for Git diff sessions")
+  if not has_panel_queue(self.file_queue) then
+    nvim.notify_info("file panel is only available for multi-file diff sessions")
     return false
   end
   local index = self.file_queue_index or self.file_queue.index or 1
@@ -1908,7 +2696,7 @@ end
 function Session:map_panel_toggle()
   local key = config_mod.section(self.config, "git", "panel", "keys").toggle_panel
   local panel = self.panel
-  if not (key and panel and self.file_queue and self.file_queue.kind == "git") then
+  if not (key and panel and has_panel_queue(self.file_queue)) then
     return
   end
   for _, buf in ipairs({ panel.nav_buf, panel.commit_buf }) do
@@ -1940,6 +2728,105 @@ function Session:hide_commit_panel()
   return true
 end
 
+-- The log a review was opened from, docked along the bottom of its tab.
+function Session:show_log_dock()
+  local walk = self.file_queue and self.file_queue.log_walk
+  local browser = walk and walk.browser
+  if not browser or browser.disposed then
+    nvim.notify_info("the Git log this review came from is closed")
+    return false
+  end
+  local log_view = require("diffbandit.util.log_view")
+  local commit = walk.commits[walk.index]
+  self.log_dock = log_view.dock(browser, commit and commit.hash)
+  walk.dock_hidden = false
+  self:resize_layout()
+  return self.log_dock ~= nil
+end
+
+function Session:hide_log_dock()
+  local walk = self.file_queue and self.file_queue.log_walk
+  local dock = self.log_dock
+  self.log_dock = nil
+  if walk then
+    -- Remembered as the walk steps, so the next commit opens without it.
+    walk.dock_hidden = true
+  end
+  if not (walk and walk.browser and dock) then
+    return false
+  end
+  local current = vim.api.nvim_get_current_win()
+  local in_dock = current == dock.win or current == dock.details_win
+  require("diffbandit.util.log_view").undock(walk.browser, self.tabpage)
+  self:resize_layout()
+  if in_dock then
+    self:focus_source()
+  end
+  return true
+end
+
+function Session:focus_log_dock()
+  local dock = self.log_dock
+  if not (dock and dock.win and vim.api.nvim_win_is_valid(dock.win)) then
+    if not self:show_log_dock() then
+      return false
+    end
+    dock = self.log_dock
+  end
+  pcall(vim.api.nvim_set_current_win, dock.win)
+  return true
+end
+
+-- Back to the diff pane last used (the right pane at first).
+function Session:focus_source()
+  local target = self.last_source_win
+  if not (target and vim.api.nvim_win_is_valid(target)) then
+    target = self.right_win
+  end
+  if target and vim.api.nvim_win_is_valid(target) then
+    pcall(vim.api.nvim_set_current_win, target)
+    return true
+  end
+  return false
+end
+
+--- Scroll the diff half a page ("down" or "up") without focusing it, `count`
+--- times, like <C-d>/<C-u> in the pane. The pane last used (the right one by
+--- default, the left when the right is empty) scrolls; the scroll lock moves
+--- the other through WinScrolled. The count repeats the scroll rather than
+--- going to <C-d>, which would keep it in the pane's 'scroll' option.
+function Session:scroll_diff(direction, count)
+  local target = self.last_source_win
+  if not (target and vim.api.nvim_win_is_valid(target)) then
+    target = self.right_win
+  end
+  if target == self.right_win and self.left_win and vim.api.nvim_win_is_valid(self.left_win)
+      and self.right_buf and vim.api.nvim_buf_is_valid(self.right_buf)
+      and vim.api.nvim_buf_line_count(self.right_buf) <= 1
+      and vim.api.nvim_buf_get_lines(self.right_buf, 0, 1, false)[1] == "" then
+    target = self.left_win
+  end
+  if not (target and vim.api.nvim_win_is_valid(target)) then
+    return false
+  end
+  local key = direction == "up" and "\21" or "\4"
+  local times = math.max(1, tonumber(count) or 1)
+  pcall(vim.api.nvim_win_call, target, function()
+    for _ = 1, times do
+      pcall(vim.cmd, "normal! " .. key)
+    end
+  end)
+  return true
+end
+
+function Session:toggle_log_dock()
+  local dock = self.log_dock
+  if dock and dock.win and vim.api.nvim_win_is_valid(dock.win) then
+    return self:hide_log_dock()
+  end
+  return self:show_log_dock()
+end
+
 function Session:toggle_commit_panel()
   if self.panel
       and self.panel.visible
@@ -1968,7 +2855,8 @@ function Session:confirm_file_boundary(direction)
   end
 
   local pending = self.pending_file_boundary
-  if pending and pending.direction == direction and pending.file_index == current then
+  local confirm = config_mod.section(self.config, "navigation").confirm_file_boundary ~= false
+  if not confirm or (pending and pending.direction == direction and pending.file_index == current) then
     self:reset_pending_file_boundary()
     self:goto_queue_file(target, "top")
     return true
@@ -2005,15 +2893,74 @@ function Session:prompt_next_file()
   end)
 end
 
+-- Record where the cursor sits in every pane after DiffBandit placed it (a
+-- jump, a file load, a document edge). While the focused pane's cursor is
+-- still there, ]c/[c step from the active hunk: a pure add or delete parks
+-- one pane's cursor on the line above the hunk, so the cursor alone would
+-- jump to the same hunk again.
+function Session:note_chunk_anchor()
+  local rows = {}
+  for _, win in ipairs({ self.left_win, self.right_win, self.left_num_win, self.right_num_win, self.connector_win }) do
+    if win and vim.api.nvim_win_is_valid(win) then
+      rows[win] = vim.api.nvim_win_get_cursor(win)[1]
+    end
+  end
+  self.chunk_anchor = { view = self.view, rows = rows }
+end
+
+local function cursor_at_chunk_anchor(self)
+  local anchor = self.chunk_anchor
+  if not (anchor and anchor.view == self.view) then
+    return false
+  end
+  local win = vim.api.nvim_get_current_win()
+  local ok, cursor = pcall(vim.api.nvim_win_get_cursor, win)
+  return ok and anchor.rows[win] == cursor[1]
+end
+
+-- Once the cursor has moved off the last hunk jumped to, ]c/[c go to the
+-- next/previous hunk from the cursor, like Vim's own ]c/[c: [c inside a hunk
+-- returns to its top first. Returns the target index (0 or #chunks + 1 when
+-- there is none that way), or nil to step from the active hunk.
+local function chunk_target_from_cursor(self, direction)
+  if self.hunk_jump_from_active or cursor_at_chunk_anchor(self) then
+    return nil
+  end
+  local row = actions.display_row_at_cursor(self)
+  if not row then
+    return nil
+  end
+  local chunks = self.view.chunks
+  if direction == "next" then
+    for index, chunk in ipairs(chunks) do
+      if chunk.display_start > row then
+        return index
+      end
+    end
+    return #chunks + 1
+  end
+  for index = #chunks, 1, -1 do
+    if chunks[index].display_start < row then
+      return index
+    end
+  end
+  return 0
+end
+
 function Session:goto_next_chunk()
   if #self.view.chunks == 0 then
     return
   end
-  if self.chunk_not_reached and actions.chunk_index_at_cursor(self) ~= self.current_chunk then
+  local target = chunk_target_from_cursor(self, "next")
+  if target and target <= #self.view.chunks then
+    self:goto_chunk(target)
+    return
+  end
+  if not target and self.chunk_not_reached and actions.chunk_index_at_cursor(self) ~= self.current_chunk then
     self:goto_chunk(self.current_chunk)
     return
   end
-  if self.current_chunk >= #self.view.chunks then
+  if target or self.current_chunk >= #self.view.chunks then
     if self:confirm_file_boundary("next") then
       return
     end
@@ -2027,7 +2974,12 @@ function Session:goto_prev_chunk()
   if #self.view.chunks == 0 then
     return
   end
-  if self.current_chunk <= 1 then
+  local target = chunk_target_from_cursor(self, "prev")
+  if target and target >= 1 then
+    self:goto_chunk(target)
+    return
+  end
+  if target or self.current_chunk <= 1 then
     if self:confirm_file_boundary("prev") then
       return
     end
@@ -2078,10 +3030,15 @@ for method, action in pairs({
   discard_hunk = "discard",
   apply_left_hunk = "apply_left",
   apply_right_hunk = "apply_right",
+  apply_left_others = "apply_left_others",
+  apply_right_others = "apply_right_others",
+  apply_left_range = "apply_left_range",
+  apply_right_range = "apply_right_range",
   undo_action = "undo",
 }) do
-  Session[method] = function(self)
-    self:after_git_action(notify_action_result(actions[action](self)))
+  Session[method] = function(self, ...)
+    self:materialize_editable_buffers()
+    self:after_git_action(notify_action_result(actions[action](self, ...)))
   end
 end
 
@@ -2105,8 +3062,11 @@ local function buffer_undo_seq(bufnr)
 end
 
 function Session:undo_edit_or_action()
-  if self.right and self.right.editable and vim.api.nvim_get_current_buf() == self.right_buf then
-    local undo_seq = buffer_undo_seq(self.right_buf)
+  local side = vim.api.nvim_get_current_buf() == self.left_buf and "left" or "right"
+  local source = self[side]
+  local bufnr = self[side .. "_buf"]
+  if source and source.editable and vim.api.nvim_get_current_buf() == bufnr then
+    local undo_seq = buffer_undo_seq(bufnr)
     local action_entry = actions.latest_undo(self)
     if action_entry
         and undo_seq ~= nil
@@ -2115,14 +3075,15 @@ function Session:undo_edit_or_action()
       self:undo_action()
       return
     end
-    if buffer_has_undo(self.right_buf) then
-      local before_tick = vim.api.nvim_buf_get_changedtick(self.right_buf)
+    if buffer_has_undo(bufnr) then
+      local before_tick = vim.api.nvim_buf_get_changedtick(bufnr)
       local ok = pcall(vim.cmd, "silent undo")
-      if ok and vim.api.nvim_buf_get_changedtick(self.right_buf) ~= before_tick then
+      if ok and vim.api.nvim_buf_get_changedtick(bufnr) ~= before_tick then
         -- Record post-undo tick before re-diff so the TextChanged that follows
         -- undo is a no-op; a later real edit advances the tick and is not swallowed.
-        self.suppress_editable_textchanged_tick = vim.api.nvim_buf_get_changedtick(self.right_buf)
-        self:refresh_editable_right()
+        self.suppress_editable_textchanged_ticks = self.suppress_editable_textchanged_ticks or {}
+        self.suppress_editable_textchanged_ticks[side] = vim.api.nvim_buf_get_changedtick(bufnr)
+        self:refresh_editable_side(side)
         return
       end
     elseif not self.file_queue then

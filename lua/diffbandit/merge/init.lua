@@ -1,6 +1,8 @@
 local diff_pair = require("diffbandit.diff.pair")
 local git = require("diffbandit.git")
+local vcs = require("diffbandit.vcs")
 local merge_model = require("diffbandit.merge.model")
+local simple_resolve = require("diffbandit.merge.simple_resolve")
 local nvim = require("diffbandit.util.nvim")
 local pending = require("diffbandit.util.pending")
 local keymaps = require("diffbandit.util.keymaps")
@@ -11,6 +13,7 @@ local document = require("diffbandit.util.document")
 local pair_renderer = require("diffbandit.merge.pair_renderer")
 local panel_mod = require("diffbandit.panel")
 local queue_host = require("diffbandit.host.queue")
+local quickfix = require("diffbandit.host.quickfix")
 local render_host = require("diffbandit.session.render_host")
 local source_mod = require("diffbandit.util.source")
 local state = require("diffbandit.state")
@@ -20,6 +23,7 @@ local view_builder = require("diffbandit.diff.view")
 local connector_width = require("diffbandit.connector.width")
 local config_mod = require("diffbandit.config")
 local kitty = require("diffbandit.kitty")
+local events = require("diffbandit.events")
 
 local Merge = {}
 Merge.__index = Merge
@@ -49,6 +53,124 @@ end
 local function can_use_real_result_buffer(path)
   return document.find_loaded_buffer(path) ~= nil or vim.fn.filereadable(path) == 1
 end
+
+local function lines_equal(a, b)
+  if #a ~= #b then
+    return false
+  end
+  for index = 1, #a do
+    if a[index] ~= b[index] then
+      return false
+    end
+  end
+  return true
+end
+
+-- The merge writes base text into the user's real file buffer while it runs.
+-- A buffer that was already open (fugitive's quickfix jump, the user's own
+-- edit) is snapshotted here so an untouched merge can put it back; stacked
+-- sessions on one buffer share the first snapshot, the only one holding the
+-- user's text. Buffers DiffBandit loaded itself are deleted on release instead.
+local result_claims = {}
+
+local function claim_result_buffer(editable, buf)
+  editable.saved_bufhidden = vim.api.nvim_get_option_value("bufhidden", { buf = buf })
+  -- The session owns this buffer until released: leaving its window (a
+  -- quickfix jump under 'nohidden') must neither unload it nor raise E37.
+  vim.api.nvim_set_option_value("bufhidden", "hide", { buf = buf })
+  if editable.created_by_diffbandit then
+    return
+  end
+  editable.claimed = true
+  local claim = result_claims[buf]
+  if claim then
+    claim.holders = claim.holders + 1
+    return
+  end
+  local cursors = {}
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    cursors[win] = vim.api.nvim_win_get_cursor(win)
+  end
+  result_claims[buf] = {
+    holders = 1,
+    lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false),
+    modified = vim.api.nvim_get_option_value("modified", { buf = buf }),
+    cursors = cursors,
+  }
+end
+
+-- Replace a whole buffer without letting marks and quickfix entries collapse
+-- onto the deleted range: :lockmarks is command-scoped, so the lines travel
+-- through this slot to a command run under it.
+local locked_replacement
+
+function Merge._apply_locked_replacement()
+  local replacement = locked_replacement
+  locked_replacement = nil
+  vim.api.nvim_buf_set_lines(replacement.buf, 0, -1, false, replacement.lines)
+end
+
+local function replace_lines_keeping_marks(buf, lines)
+  locked_replacement = { buf = buf, lines = lines }
+  vim.cmd("lockmarks lua require('diffbandit.merge')._apply_locked_replacement()")
+end
+
+-- status (see Merge:result_status) says what the buffer holds now: only an
+-- "untouched" merge goes back to the snapshot. Edits and resolved text stay.
+local function release_result_buffer(editable, buf, status)
+  if not editable or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local claim = editable.claimed and result_claims[buf]
+  if claim then
+    claim.holders = claim.holders - 1
+    if claim.holders <= 0 then
+      result_claims[buf] = nil
+      if status == "untouched" then
+        pcall(vim.api.nvim_set_option_value, "modifiable", true, { buf = buf })
+        replace_lines_keeping_marks(buf, claim.lines)
+        vim.api.nvim_set_option_value("modified", claim.modified, { buf = buf })
+        for win, cursor in pairs(claim.cursors) do
+          if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
+            pcall(vim.api.nvim_win_set_cursor, win, cursor)
+          end
+        end
+      end
+    end
+  elseif status == "untouched" then
+    pcall(vim.api.nvim_set_option_value, "modified", false, { buf = buf })
+  end
+  -- Unsaved edits must survive the buffer leaving its last window.
+  if status ~= "edited" and editable.saved_bufhidden then
+    pcall(vim.api.nvim_set_option_value, "bufhidden", editable.saved_bufhidden, { buf = buf })
+  end
+  document.cleanup_created_buffer(editable, { discard_if_unchanged = true })
+end
+
+-- Per-file session state kept for a file left with unsaved edits, so coming
+-- back to it (a panel selection, a quickfix jump) resumes instead of resetting
+-- the result to base.
+local DRAFT_FIELDS = {
+  "base_lines",
+  "local_lines",
+  "remote_lines",
+  "has_local",
+  "has_remote",
+  "delete_result",
+  "result_lines",
+  "conflicts",
+  "non_conflicting",
+  "local_hunks",
+  "remote_hunks",
+  "current_conflict",
+  "line_ending_warning",
+  "merge_context",
+  "result_editable",
+  "result_buf",
+  "result_initial_lines",
+  "resolved_lines",
+  "simple_resolved",
+}
 
 -- A merge host decides where the three sides came from and what resolving
 -- means. The git host reads index stages, writes the worktree, and runs
@@ -150,11 +272,22 @@ function Merge.data_from_texts(root, path, texts, config)
 end
 
 function Merge.load(root, path, config)
-  local stages, err = git.conflict_stages(root, path)
+  local stages, err = vcs.conflict_stages(root, path)
   if not stages then
     return nil, err
   end
-  return Merge.data_from_texts(root, path, stages, config)
+  local data = Merge.data_from_texts(root, path, stages, config)
+  data.labels = stages.labels
+  return data
+end
+
+-- The backend's own merge host when it has one (jj), else git's.
+function Merge.host_for_root(root)
+  local backend = root and vcs.for_root(root)
+  if backend and type(backend.merge_host) == "function" then
+    return backend.merge_host()
+  end
+  return Merge.git_host()
 end
 
 local function read_file_text(path, what)
@@ -211,6 +344,7 @@ function Merge.start(data, config, opts)
   local self = setmetatable({}, Merge)
   self.config = config or state.get_config()
   self.id = state.next_session_id()
+  self.kind = "merge"
   self.ns = vim.api.nvim_create_namespace("DiffBanditMerge" .. tostring(self.id))
   self.result_left_ns = vim.api.nvim_create_namespace("DiffBanditMergeResultLeft" .. tostring(self.id))
   self.result_right_ns = vim.api.nvim_create_namespace("DiffBanditMergeResultRight" .. tostring(self.id))
@@ -230,9 +364,11 @@ function Merge.start(data, config, opts)
   self.local_hunks = data.local_hunks or {}
   self.remote_hunks = data.remote_hunks or {}
   self.current_conflict = #self.conflicts > 0 and 1 or 0
+  -- Resolutions the magic wand wrote, by cluster key (see simple_resolve).
+  self.simple_resolved = {}
   self.selected_pair_hunk = nil
   self.line_ending_warning = data.line_ending_warning
-  self.host = opts.host or Merge.git_host()
+  self.host = opts.host or Merge.host_for_root(data.root)
   self.file_queue = opts.queue
   self.file_queue_index = opts.queue_index or (opts.queue and opts.queue.index)
   self.right_win = nil
@@ -297,7 +433,8 @@ function Merge.start(data, config, opts)
     if ft and ft ~= "" then
       pcall(vim.api.nvim_set_option_value, "filetype", ft, { buf = self.result_buf })
     end
-    self:set_result_buffer_lines(self.result_lines)
+    claim_result_buffer(self.result_editable, self.result_buf)
+    self:set_result_buffer_lines(self.result_lines, { keep_marks = true })
     self.result_editable.initial_changedtick = vim.api.nvim_buf_get_changedtick(self.result_buf)
   else
     if result_err then
@@ -310,6 +447,9 @@ function Merge.start(data, config, opts)
       filetype = ft,
     })
   end
+  self.drafts = {}
+  self.result_initial_lines = logical_buffer_lines(self.result_buf)
+  self.resolved_lines = nil
   self.remote_buf = make_buffer(source_label(self.path, "remote"), self.remote_lines, {
     modifiable = false,
     filetype = ft,
@@ -328,7 +468,7 @@ function Merge.start(data, config, opts)
   self.result_header_buf = self.status_enabled and make_gutter_buffer() or nil
   self.remote_header_buf = self.status_enabled and make_gutter_buffer() or nil
 
-  vim.cmd("tabnew")
+  nvim.open_tab()
   self.tabpage = vim.api.nvim_get_current_tabpage()
   if self.panel_enabled then
     self.panel = {
@@ -392,14 +532,15 @@ function Merge.start(data, config, opts)
     return layout.open_unfocusable_win(buf, anchor_win, { width = width })
   end
 
-  local num_width = math.max(3, ui.digits_of(math.max(#self.local_lines, #self.result_lines, #self.remote_lines)))
+  local num_width = ui.digits_of(math.max(#self.local_lines, #self.result_lines, #self.remote_lines))
   self.number_width = num_width
-  self.local_num_win = open_gutter(self.local_num_buf, self.local_win, num_width + 1)
+  local num_pane_width = ui.number_pane_width(num_width)
+  self.local_num_win = open_gutter(self.local_num_buf, self.local_win, num_pane_width)
   self.local_result_connector_win = open_gutter(self.local_result_connector_buf, self.local_num_win, self.connector_width)
-  self.result_left_num_win = open_gutter(self.result_left_num_buf, self.local_result_connector_win, num_width + 1)
-  self.result_right_num_win = open_gutter(self.result_right_num_buf, self.result_win, num_width + 1)
+  self.result_left_num_win = open_gutter(self.result_left_num_buf, self.local_result_connector_win, num_pane_width)
+  self.result_right_num_win = open_gutter(self.result_right_num_buf, self.result_win, num_pane_width)
   self.result_remote_connector_win = open_gutter(self.result_remote_connector_buf, self.result_right_num_win, self.connector_width)
-  self.remote_num_win = open_gutter(self.remote_num_buf, self.result_remote_connector_win, num_width + 1)
+  self.remote_num_win = open_gutter(self.remote_num_buf, self.result_remote_connector_win, num_pane_width)
 
   self.right_win = self.result_win
   document.ensure_syntax_features(self.local_buf, ft)
@@ -421,6 +562,7 @@ function Merge.start(data, config, opts)
   self:setup_autocmds()
   self:setup_keymaps()
   self:render()
+  self:run_auto_resolve()
   if self.panel_enabled then
     panel_mod.attach(self, {
       initial_selection = self.panel_initial_selection,
@@ -433,6 +575,7 @@ function Merge.start(data, config, opts)
     vim.api.nvim_set_current_win(self.result_win)
   end
   state.register(self)
+  events.emit("DiffBanditSessionOpen", events.snapshot(self))
   return self, nil
 end
 
@@ -440,11 +583,11 @@ function Merge.start_for_path(path, opts, config)
   opts = opts or {}
   config = config or state.get_config()
   local start = path or vim.api.nvim_buf_get_name(0) or vim.loop.cwd()
-  local root, root_err = git.find_root(start)
+  local root, root_err = vcs.find_root(start)
   if not root then
     return nil, root_err
   end
-  local rel = path and git.relpath(root, path) or git.relpath(root, vim.api.nvim_buf_get_name(0))
+  local rel = vcs.relpath(root, path or git.current_file())
   if not rel or rel == "" then
     return nil, "no conflict path provided"
   end
@@ -490,6 +633,14 @@ function Merge:apply_window_options()
       }))
     end
   end
+  -- The separators between each number pane and its connector core are
+  -- bridged by the connector renderer, not drawn.
+  local bridged = {
+    [self.local_num_win or -1] = true,
+    [self.local_result_connector_win or -1] = true,
+    [self.result_right_num_win or -1] = true,
+    [self.result_remote_connector_win or -1] = true,
+  }
   for _, win in ipairs({
     self.local_num_win,
     self.local_result_connector_win,
@@ -499,7 +650,7 @@ function Merge:apply_window_options()
     self.remote_num_win,
   }) do
     if win and vim.api.nvim_win_is_valid(win) then
-      set_win_options(win, layout.win_opts.gutter())
+      set_win_options(win, layout.win_opts.gutter(nil, bridged[win] == true))
     end
   end
   for _, win in ipairs({ self.local_header_win, self.result_header_win, self.remote_header_win }) do
@@ -522,7 +673,7 @@ function Merge:layout_windows()
       set_win_height(win, 1)
     end
   end
-  local num_pane_width = (self.number_width or 3) + 1
+  local num_pane_width = ui.number_pane_width(self.number_width or 1)
   local core_width = self.connector_width or connector_width.minimum(self.config)
   set_win_width(self.local_num_win, num_pane_width)
   set_win_width(self.local_result_connector_win, core_width)
@@ -766,29 +917,41 @@ function Merge:setup_autocmds()
       self:request_render()
     end,
   })
-  -- The three content panes scroll independently; DiffBandit owns gutter
-  -- synchronization (same contract as two-way sessions — no scrollbind).
+  -- The three content panes scroll independently (no scroll lock yet);
+  -- DiffBandit owns gutter synchronization, so gutters and headers stay out
+  -- of a user's 'scrollbind'.
+  local function is_gutter_win(win)
+    return win == self.local_num_win
+      or win == self.local_result_connector_win
+      or win == self.result_left_num_win
+      or win == self.result_right_num_win
+      or win == self.result_remote_connector_win
+      or win == self.remote_num_win
+  end
+  layout.keep_helpers_unbound(self.augroup, function(win)
+    return is_gutter_win(win)
+      or win == self.local_header_win
+      or win == self.result_header_win
+      or win == self.remote_header_win
+  end)
   vim.api.nvim_create_autocmd("WinScrolled", {
     group = self.augroup,
     callback = function(event)
       if self.disposed or self.syncing_scroll then
         return
       end
-      -- WinScrolled delivers the scrolled window ID via <amatch>.
-      local win = tonumber(event.match)
-      if win ~= self.local_win
-          and win ~= self.result_win
-          and win ~= self.remote_win
-          and win ~= self.local_num_win
-          and win ~= self.local_result_connector_win
-          and win ~= self.result_left_num_win
-          and win ~= self.result_right_num_win
-          and win ~= self.result_remote_connector_win
-          and win ~= self.remote_num_win then
-        return
+      -- Any window in the event, not only <amatch> (its first): one scroll
+      -- moves every 'scrollbind' window at once.
+      for _, win in ipairs(nvim.scrolled_wins(event)) do
+        if win == self.local_win
+            or win == self.result_win
+            or win == self.remote_win
+            or is_gutter_win(win) then
+          self:sync_gutter_viewports()
+          self:request_render()
+          return
+        end
       end
-      self:sync_gutter_viewports()
-      self:request_render()
     end,
   })
   vim.api.nvim_create_autocmd("TabClosed", {
@@ -799,6 +962,18 @@ function Merge:setup_autocmds()
       end
     end,
   })
+  -- Quickfix entries (fugitive's) describe git index stages. File-host merges
+  -- edit one tool-owned file, and jj has no index: nothing to follow.
+  if self.host.kind == "git" then
+    quickfix.watch(self, self.augroup, {
+      panes = function()
+        return self:pane_buffers()
+      end,
+      follow = function(entry, items, idx)
+        self:follow_quickfix_entry(entry, items, idx)
+      end,
+    })
+  end
 end
 
 -- Snap every number pane and connector window to its owning content pane's
@@ -899,7 +1074,7 @@ function Merge:show_pane(side)
   if not (self.result_win and vim.api.nvim_win_is_valid(self.result_win)) then
     return
   end
-  local num_pane_width = (self.number_width or 3) + 1
+  local num_pane_width = ui.number_pane_width(self.number_width or 1)
   local core_width = self.connector_width or connector_width.minimum(self.config)
   local function open_gutter(buf, anchor_win, width)
     return layout.open_unfocusable_win(buf, anchor_win, { width = width })
@@ -1063,9 +1238,16 @@ function Merge:render_view_key(result_tick)
   }, ":")
 end
 
-function Merge:set_result_buffer_lines(lines)
+-- opts.keep_marks: the text is being swapped in rather than edited (see
+-- replace_lines_keeping_marks).
+function Merge:set_result_buffer_lines(lines, opts)
   self.result_buffer_update_depth = (self.result_buffer_update_depth or 0) + 1
-  local ok, err = pcall(vim.api.nvim_buf_set_lines, self.result_buf, 0, -1, false, lines or {})
+  local ok, err
+  if opts and opts.keep_marks then
+    ok, err = pcall(replace_lines_keeping_marks, self.result_buf, lines or {})
+  else
+    ok, err = pcall(vim.api.nvim_buf_set_lines, self.result_buf, 0, -1, false, lines or {})
+  end
   self.result_buffer_update_depth = math.max(0, (self.result_buffer_update_depth or 1) - 1)
   if not ok then
     error(err)
@@ -1099,6 +1281,10 @@ function Merge:setup_keymaps()
     map(buf, keys.accept_both, function() self:accept("both") end, "Merge", "Accept both, local then remote")
     map(buf, keys.apply_non_conflicting, function() self:apply_non_conflicting() end,
       "Merge", "Apply every non-conflicting change")
+    map(buf, keys.resolve_simple, function() self:resolve_simple_conflicts() end,
+      "Merge", "Resolve the conflict at the cursor if it is simple")
+    map(buf, keys.resolve_all_simple, function() self:resolve_simple_conflicts({ all = true }) end,
+      "Merge", "Resolve every simple conflict in the file")
     map(buf, keys.focus_panel, function() self:focus_commit_panel_for_current_file() end,
       "Panel", "Open or focus the commit panel")
     map(buf, document_keys.top, function() self:goto_document_edge("top") end,
@@ -1142,6 +1328,7 @@ function Merge:show_key_help()
       },
     },
     help_key = config_mod.section(self.config, "navigation").help_key,
+    close_key = config_mod.close_key(self.config, config_mod.section(self.config, "merge", "keys").close) or false,
   })
 end
 
@@ -1153,6 +1340,10 @@ function Merge:status_text()
     conflict_text = string.format("conflict %d/%d", self.current_conflict, #self.conflicts)
   else
     conflict_text = string.format("%d conflicts", #self.conflicts)
+  end
+  local auto_resolved = self:auto_resolved_count()
+  if auto_resolved > 0 then
+    conflict_text = conflict_text .. string.format("  %d auto-resolved", auto_resolved)
   end
   if self.line_ending_warning and config_mod.section(self.config, "merge", "line_endings").warn ~= false then
     conflict_text = conflict_text .. "  " .. self.line_ending_warning
@@ -1301,7 +1492,7 @@ function Merge:render_zero_range_delete_overlay(row, sides)
     right = sides.right and not hidden.remote_pane or false,
   }
   row = math.max(0, row or 0)
-  local number_pane_width = math.max(1, (self.number_width or 3) + 1)
+  local number_pane_width = ui.number_pane_width(self.number_width or 1)
   local connector_width = math.max(1, self.connector_width or 1)
   local result_width = self.result_win and vim.api.nvim_win_is_valid(self.result_win)
     and vim.api.nvim_win_get_width(self.result_win)
@@ -1453,7 +1644,7 @@ function Merge:render(opts)
 
   self.row_space_dirty = false
   self.result_lines = next_result_lines
-  self.number_width = math.max(3, ui.digits_of(math.max(#self.local_lines, #self.result_lines, #self.remote_lines)))
+  self.number_width = ui.digits_of(math.max(#self.local_lines, #self.result_lines, #self.remote_lines))
   local left_pair, left_err = diff_pair.build(self.local_lines, self.result_lines, self.config)
   local right_pair, right_err = diff_pair.build(self.remote_lines, self.result_lines, self.config)
   if not left_pair or not right_pair then
@@ -2053,13 +2244,13 @@ end
 
 function Merge:open_merge_file(index, opts)
   opts = opts or {}
-  self:clear_keymaps()
   local queue = self.file_queue
   local entry = queue and queue.entries and queue.entries[index]
   if not entry then
     return false
   end
   if entry.status ~= "U" and entry.kind ~= "unmerged" then
+    self:clear_keymaps()
     return self:goto_queue_file(index, "top", opts)
   end
   local data, err = Merge.load(queue.root, entry.path, self.config)
@@ -2068,52 +2259,136 @@ function Merge:open_merge_file(index, opts)
     return false
   end
   queue_host.set_index(self, index)
-  self.root = data.root
-  self.path = data.path
-  self.base_lines = data.base_lines or {}
-  self.local_lines = data.local_lines or {}
-  self.remote_lines = data.remote_lines or {}
-  self.has_local = data.has_local ~= false
-  self.has_remote = data.has_remote ~= false
-  self.delete_result = false
-  self.result_lines = data.result_lines or vim.deepcopy(self.base_lines)
-  self.conflicts = data.conflicts or {}
-  self.non_conflicting = data.non_conflicting or {}
-  self.local_hunks = data.local_hunks or {}
-  self.remote_hunks = data.remote_hunks or {}
-  self.current_conflict = #self.conflicts > 0 and 1 or 0
-  self.line_ending_warning = data.line_ending_warning
-  self.merge_context = self.host.context(self.root, data)
+  return self:switch_merge_file(data, opts, index)
+end
 
-  local ft = source_mod.detect_filetype(self.path)
+-- What the result buffer holds relative to this file's merge: "resolved" (the
+-- text :w wrote), "untouched" (the text the merge started from), or "edited".
+function Merge:result_status()
+  if not (self.result_buf and vim.api.nvim_buf_is_valid(self.result_buf)) then
+    return "gone"
+  end
+  local lines = logical_buffer_lines(self.result_buf)
+  if self.resolved_lines and lines_equal(lines, self.resolved_lines) then
+    return "resolved"
+  end
+  if not self.delete_result and self.result_initial_lines and lines_equal(lines, self.result_initial_lines) then
+    return "untouched"
+  end
+  return "edited"
+end
+
+-- Show `data` (from Merge.load) in this session's panes. panel_index is the
+-- file's queue index, when it has one.
+function Merge:switch_merge_file(data, opts, panel_index)
+  opts = opts or {}
+  local old_path = self.path
+  local old_status = self:result_status()
+  local same_file = data.path == old_path
+  if not (same_file and old_status ~= "resolved") then
+    self:clear_keymaps()
+    local fresh = self:load_merge_data(data, old_status)
+    self:configure_windows()
+    self:setup_autocmds()
+    self:setup_keymaps()
+    self:render({ force_pair_rebuild = true })
+    -- A returning draft already carries whatever the wand did to it.
+    if fresh then
+      self:run_auto_resolve()
+    end
+  end
+  if self.panel then
+    panel_mod.render(self, panel_index or self.file_queue_index)
+  end
+  if opts.navigate_change == "prev" then
+    self:goto_prev_conflict()
+  elseif opts.navigate_change == "next" then
+    self:goto_next_conflict()
+  end
+  if opts.preserve_focus and self.panel and self.panel.nav_win and vim.api.nvim_win_is_valid(self.panel.nav_win) then
+    vim.api.nvim_set_current_win(self.panel.nav_win)
+  end
+  return true
+end
+
+function Merge:load_merge_data(data, old_status)
+  local same_file = data.path == self.path
   local old_result_editable = self.result_editable
   local old_result_buf = self.result_buf
-  self.result_editable = nil
-  local result_path = self.host.result_path(self.root, self.path)
-  if result_path and can_use_real_result_buffer(result_path) then
-    self.result_editable = {
-      target = "merge-result",
-      path = document.normalize_path(result_path) or result_path,
-    }
-  end
-  local result_buf, result_err
-  if self.result_editable then
-    result_buf, result_err = document.acquire_buffer(self.result_editable)
-  end
-  if result_buf then
-    self.result_buf = result_buf
-  else
-    -- An acquire failure must still fall back to a scratch result buffer so
-    -- the session never keeps rendering into the previous file's buffer.
-    if result_err then
-      nvim.notify_warn(tostring(result_err))
-      self.result_editable = nil
+  if old_status == "edited" then
+    local stash = {}
+    for _, field in ipairs(DRAFT_FIELDS) do
+      stash[field] = self[field]
     end
-    self.result_buf = make_buffer("diffbandit-merge-result-" .. tostring(self.id) .. ":" .. self.path, {}, {
-      buftype = "acwrite",
-      modifiable = true,
-      filetype = ft,
-    })
+    stash.result_lines = logical_buffer_lines(old_result_buf)
+    self.drafts[self.path] = stash
+  end
+  local draft = self.drafts[data.path]
+  self.drafts[data.path] = nil
+  if draft and not vim.api.nvim_buf_is_valid(draft.result_buf) then
+    draft = nil
+  end
+
+  self.root = data.root
+  self.path = data.path
+  if draft then
+    for _, field in ipairs(DRAFT_FIELDS) do
+      self[field] = draft[field]
+    end
+  else
+    self.base_lines = data.base_lines or {}
+    self.local_lines = data.local_lines or {}
+    self.remote_lines = data.remote_lines or {}
+    self.has_local = data.has_local ~= false
+    self.has_remote = data.has_remote ~= false
+    self.delete_result = false
+    self.result_lines = data.result_lines or vim.deepcopy(self.base_lines)
+    self.conflicts = data.conflicts or {}
+    self.non_conflicting = data.non_conflicting or {}
+    self.local_hunks = data.local_hunks or {}
+    self.remote_hunks = data.remote_hunks or {}
+    self.current_conflict = #self.conflicts > 0 and 1 or 0
+    self.simple_resolved = {}
+    self.line_ending_warning = data.line_ending_warning
+    self.merge_context = self.host.context(self.root, data)
+  end
+  self.auto_resolved_cache = nil
+
+  local ft = source_mod.detect_filetype(self.path)
+  -- Re-merging the file already shown keeps its buffer and claim.
+  if not draft and not same_file then
+    self.result_editable = nil
+    local result_path = self.host.result_path(self.root, self.path)
+    if result_path and can_use_real_result_buffer(result_path) then
+      self.result_editable = {
+        target = "merge-result",
+        path = document.normalize_path(result_path) or result_path,
+      }
+    end
+    local result_buf, result_err
+    if self.result_editable then
+      result_buf, result_err = document.acquire_buffer(self.result_editable)
+    end
+    if result_buf then
+      self.result_buf = result_buf
+      claim_result_buffer(self.result_editable, self.result_buf)
+    else
+      -- An acquire failure must still fall back to a scratch result buffer so
+      -- the session never keeps rendering into the previous file's buffer.
+      if result_err then
+        nvim.notify_warn(tostring(result_err))
+        self.result_editable = nil
+      end
+      self.result_buf = make_buffer("diffbandit-merge-result-" .. tostring(self.id) .. ":" .. self.path, {}, {
+        buftype = "acwrite",
+        modifiable = true,
+        filetype = ft,
+      })
+    end
+  end
+  if old_status == "edited" and old_result_buf ~= self.result_buf then
+    -- The stashed draft lives in this buffer until the session comes back.
+    pcall(vim.api.nvim_set_option_value, "bufhidden", "hide", { buf = old_result_buf })
   end
   if self.result_win and vim.api.nvim_win_is_valid(self.result_win) then
     vim.api.nvim_win_set_buf(self.result_win, self.result_buf)
@@ -2122,7 +2397,9 @@ function Merge:open_merge_file(index, opts)
   -- that is still displayed closes its window.
   if old_result_buf ~= self.result_buf then
     self:clear_result_paint_namespaces(old_result_buf)
-    document.cleanup_created_buffer(old_result_editable, { discard_if_unchanged = true })
+    if old_status ~= "edited" then
+      release_result_buffer(old_result_editable, old_result_buf, old_status)
+    end
   end
   -- The outer source buffers are reused across file switches; rename them so
   -- window statuslines follow the newly opened file.
@@ -2133,12 +2410,15 @@ function Merge:open_merge_file(index, opts)
   vim.api.nvim_set_option_value("modified", false, { buf = self.local_buf })
   vim.api.nvim_set_option_value("modifiable", false, { buf = self.local_buf })
   vim.api.nvim_set_option_value("modifiable", true, { buf = self.result_buf })
-  self:set_result_buffer_lines(self.result_lines)
-  if self.result_editable then
-    self.result_editable.initial_changedtick = vim.api.nvim_buf_get_changedtick(self.result_buf)
+  if not draft then
+    self:set_result_buffer_lines(self.result_lines, { keep_marks = true })
+    if self.result_editable then
+      self.result_editable.initial_changedtick = vim.api.nvim_buf_get_changedtick(self.result_buf)
+    end
+    vim.api.nvim_set_option_value("modified", false, { buf = self.result_buf })
+    self.result_initial_lines = logical_buffer_lines(self.result_buf)
+    self.resolved_lines = nil
   end
-  vim.api.nvim_set_option_value("modified", false, { buf = self.result_buf })
-  vim.api.nvim_set_option_value("modifiable", true, { buf = self.result_buf })
   vim.api.nvim_set_option_value("modifiable", true, { buf = self.remote_buf })
   vim.api.nvim_buf_set_lines(self.remote_buf, 0, -1, false, self.remote_lines)
   vim.api.nvim_set_option_value("modified", false, { buf = self.remote_buf })
@@ -2153,22 +2433,63 @@ function Merge:open_merge_file(index, opts)
   if self.result_editable then
     document.ensure_language_features(self.result_buf, ft)
   end
-  self:configure_windows()
-  self:setup_autocmds()
-  self:setup_keymaps()
-  self:render({ force_pair_rebuild = true })
+  return draft == nil
+end
+
+-- The content and panel windows, each with the buffer it should be showing.
+function Merge:pane_buffers()
+  local panes = {
+    { self.local_win, self.local_buf },
+    { self.result_win, self.result_buf },
+    { self.remote_win, self.remote_buf },
+  }
   if self.panel then
-    panel_mod.render(self, index)
+    panes[#panes + 1] = { self.panel.nav_win, self.panel.nav_buf }
+    panes[#panes + 1] = { self.panel.commit_win, self.panel.commit_buf }
   end
-  if opts.navigate_change == "prev" then
-    self:goto_prev_conflict()
-  elseif opts.navigate_change == "next" then
-    self:goto_next_conflict()
+  return panes
+end
+
+function Merge:follow_quickfix_entry(entry, items, idx)
+  -- Entries are per hunk: the Nth entry of a file is its Nth conflict. Their
+  -- line numbers count conflict-marker lines, which the result does not have.
+  local ordinal = 0
+  for index = 1, idx do
+    if items[index].bufnr == entry.bufnr and items[index].valid == 1 then
+      ordinal = ordinal + 1
+    end
   end
-  if opts.preserve_focus and self.panel and self.panel.nav_win and vim.api.nvim_win_is_valid(self.panel.nav_win) then
-    vim.api.nvim_set_current_win(self.panel.nav_win)
+  local focus = vim.api.nvim_get_current_win()
+  local name = vim.api.nvim_buf_get_name(entry.bufnr)
+  local rel = name ~= "" and vcs.relpath(self.root, name) or nil
+  if quickfix.restore_panes(self:pane_buffers()) then
+    self:apply_window_options()
   end
-  return true
+  if rel ~= self.path then
+    local data = rel and Merge.load(self.root, rel, self.config)
+    if not data then
+      self:sync_gutter_viewports()
+      nvim.notify_info(string.format("%s has no unresolved conflict", rel or name))
+      return
+    end
+    local queue_index
+    for index, queued in ipairs(self.file_queue and self.file_queue.entries or {}) do
+      if queued.path == rel then
+        queue_index = index
+      end
+    end
+    if queue_index then
+      queue_host.set_index(self, queue_index)
+    end
+    self:switch_merge_file(data, {}, queue_index)
+  end
+  if #self.conflicts > 0 then
+    self:goto_conflict(math.max(ordinal, 1))
+  end
+  self:sync_gutter_viewports()
+  if vim.api.nvim_win_is_valid(focus) then
+    vim.api.nvim_set_current_win(focus)
+  end
 end
 
 function Merge:goto_queue_file(index, chunk_position, opts)
@@ -2201,6 +2522,7 @@ function Merge:goto_queue_file(index, chunk_position, opts)
     return false
   end
   state.register(session)
+  events.emit("DiffBanditSessionOpen", events.snapshot(session))
   -- Replace this merge view rather than stacking a tab per switch (issue #20).
   self:close()
   if session.tabpage and vim.api.nvim_tabpage_is_valid(session.tabpage) then
@@ -2335,13 +2657,16 @@ function Merge:accept(side)
   return self:replace_result_region(self.current_conflict, replacement)
 end
 
-function Merge:apply_non_conflicting()
+function Merge:apply_non_conflicting(opts)
+  opts = opts or {}
   -- Base line numbers are stale once a conflict was resolved or the result
   -- edited, so place each hunk against the current result (see model).
   local lines = logical_buffer_lines(self.result_buf)
   local plan = merge_model.plan_non_conflicting(self.base_lines, lines, self.non_conflicting, self.config)
   if #plan.edits == 0 then
-    nvim.notify_info("no non-conflicting changes left to apply")
+    if not opts.quiet then
+      nvim.notify_info("no non-conflicting changes left to apply")
+    end
     return false
   end
   -- Bottom-to-top, so each edit's rows are still valid when it applies;
@@ -2351,13 +2676,173 @@ function Merge:apply_non_conflicting()
     merge_model.track_result_edit(self.conflicts, edit.start, edit.count, #edit.replacement)
   end
   self:set_result_buffer_lines(lines)
-  if plan.skipped > 0 then
-    nvim.notify_info(string.format("applied non-conflicting changes (%d already in the result)", plan.skipped))
-  else
-    nvim.notify_info("applied non-conflicting changes")
+  if not opts.quiet then
+    if plan.skipped > 0 then
+      nvim.notify_info(string.format("applied non-conflicting changes (%d already in the result)", plan.skipped))
+    else
+      nvim.notify_info("applied non-conflicting changes")
+    end
   end
   self:render()
   return true
+end
+
+function Merge:simple_resolve_input()
+  return {
+    base_lines = self.base_lines,
+    local_lines = self.local_lines,
+    remote_lines = self.remote_lines,
+    local_hunks = self.local_hunks,
+    remote_hunks = self.remote_hunks,
+    conflicts = self.conflicts,
+  }
+end
+
+-- The result row the cursor stands for: the cursor itself in the result
+-- pane, the facing result row in a side pane.
+function Merge:cursor_result_row()
+  local win = vim.api.nvim_get_current_win()
+  local function cursor_row(w)
+    return w and vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_cursor(w)[1] or 1
+  end
+  if win == self.local_win and self.local_result_pair then
+    return view_builder.counterpart_row((self.local_result_pair.view or {}).line_meta or {}, "left", cursor_row(win))
+  end
+  if win == self.remote_win and self.result_remote_pair then
+    return view_builder.counterpart_row((self.result_remote_pair.view or {}).line_meta or {}, "left", cursor_row(win))
+  end
+  return cursor_row(self.result_win)
+end
+
+-- The conflict cluster whose rows in the current result hold `row`; an
+-- empty (insertion) region matches the rows on either side of it.
+function Merge:cluster_at_result_row(row, result_lines)
+  local hunks = simple_resolve.result_hunks(self.base_lines, result_lines, self.config)
+  for _, cluster in ipairs(simple_resolve.clusters(self.conflicts)) do
+    local where = simple_resolve.locate(hunks, cluster.start, cluster.count)
+    local first, count = where.rows_first, where.rows_count
+    if count > 0 and row >= first and row < first + count then
+      return cluster
+    end
+    if count == 0 and (row == first - 1 or row == first) then
+      return cluster
+    end
+  end
+  return nil
+end
+
+--- The magic wand (gs / gS): resolve conflicts where both sides changed the
+--- same lines but their word-level edits do not collide. opts.all resolves
+--- every simple conflict in the file, otherwise the one at the cursor;
+--- opts.quiet skips the messages. Conflicts the result already changed
+--- (accepted or edited by hand) are left alone. All edits land in one
+--- buffer change, so one `u` reverts them; nothing is staged until :w.
+function Merge:resolve_simple_conflicts(opts)
+  opts = opts or {}
+  local function info(message)
+    if not opts.quiet then
+      nvim.notify_info(message)
+    end
+  end
+  if #self.conflicts == 0 then
+    info("no merge conflicts in this file")
+    return false
+  end
+  local lines = logical_buffer_lines(self.result_buf)
+  local only
+  if not opts.all then
+    local cluster = self:cluster_at_result_row(self:cursor_result_row(), lines)
+    if not cluster then
+      info("no conflict at the cursor")
+      return false
+    end
+    only = cluster.key
+  end
+  local plan = simple_resolve.plan(self:simple_resolve_input(), lines, {
+    only = only,
+    config = self.config,
+    ignore_whitespace = config_mod.section(self.config, "merge", "simple_resolve").ignore_whitespace ~= false,
+  })
+  if #plan.edits == 0 then
+    if not opts.all then
+      info(plan.touched > 0 and "this conflict was already changed in the result"
+        or "this conflict is not simple; resolve it by hand")
+    elseif plan.not_simple > 0 then
+      info(string.format("no simple conflicts to resolve (%d need a hand resolution)", plan.not_simple))
+    else
+      info("no unresolved conflicts left")
+    end
+    return false
+  end
+  for _, edit in ipairs(plan.edits) do
+    lines = text.replace_range(lines, edit.start, edit.count, edit.replacement)
+    merge_model.track_result_edit(self.conflicts, edit.start, edit.count, #edit.replacement)
+    self.simple_resolved[edit.cluster.key] = edit.replacement
+  end
+  self.delete_result = false
+  self:set_result_buffer_lines(lines)
+  if opts.all then
+    local left = plan.not_simple > 0 and string.format(", %d need a hand resolution", plan.not_simple) or ""
+    info(string.format("resolved %d simple conflict%s%s", #plan.edits, #plan.edits == 1 and "" or "s", left))
+  else
+    info("resolved a simple conflict")
+  end
+  self:render()
+  return true
+end
+
+-- Conflicts whose rows in the result still hold the wand's resolution
+-- (an undo or a hand edit takes them out of the count). Cached per result
+-- change: the status line renders on every scroll.
+function Merge:auto_resolved_count()
+  if not next(self.simple_resolved or {}) then
+    return 0
+  end
+  local buf = self.result_buf
+  if not (buf and vim.api.nvim_buf_is_valid(buf)) then
+    return 0
+  end
+  local key = tostring(buf) .. ":" .. tostring(vim.api.nvim_buf_get_changedtick(buf))
+  local cache = self.auto_resolved_cache
+  if cache and cache.key == key then
+    return cache.count
+  end
+  local lines = logical_buffer_lines(buf)
+  local hunks = simple_resolve.result_hunks(self.base_lines, lines, self.config)
+  local count = 0
+  for _, cluster in ipairs(simple_resolve.clusters(self.conflicts)) do
+    local resolved = self.simple_resolved[cluster.key]
+    if resolved then
+      local where = simple_resolve.locate(hunks, cluster.start, cluster.count)
+      if where.touched and where.rows_count == #resolved then
+        local same = true
+        for i, line in ipairs(resolved) do
+          if lines[where.rows_first + i - 1] ~= line then
+            same = false
+            break
+          end
+        end
+        if same then
+          count = count + 1
+        end
+      end
+    end
+  end
+  self.auto_resolved_cache = { key = key, count = count }
+  return count
+end
+
+-- merge.auto_resolve_simple / merge.auto_apply_non_conflicting: run the
+-- wand and gA when a conflict file opens. Simple conflicts go first so a
+-- non-conflicting change next to an insertion conflict cannot hold it back.
+function Merge:run_auto_resolve()
+  local merge_config = config_mod.section(self.config, "merge")
+  if merge_config.auto_resolve_simple == true and #self.conflicts > 0 then
+    self:resolve_simple_conflicts({ all = true, quiet = true })
+  end
+  if merge_config.auto_apply_non_conflicting == true and #self.non_conflicting > 0 then
+    self:apply_non_conflicting({ quiet = true })
+  end
 end
 
 function Merge:resolve()
@@ -2371,6 +2856,7 @@ function Merge:resolve()
     return false
   end
   pcall(vim.api.nvim_set_option_value, "modified", false, { buf = self.result_buf })
+  self.resolved_lines = logical_buffer_lines(self.result_buf)
   if self.host.after_resolve then
     self.host.after_resolve(self)
   end
@@ -2429,6 +2915,7 @@ function Merge:close(from_autocmd)
     return
   end
   panel_mod.save_draft(self)
+  local result_status = self:result_status()
   self.disposed = true
   kitty.detach(self)
   self:clear_keymaps()
@@ -2444,7 +2931,22 @@ function Merge:close(from_autocmd)
   end
   pending.done(self.render_timer_token)
   self:clear_result_paint_namespaces(self.result_buf)
-  document.cleanup_created_buffer(self.result_editable, { discard_if_unchanged = true })
+  release_result_buffer(self.result_editable, self.result_buf, result_status)
+  local unsaved = {}
+  if result_status == "edited" and self.result_editable then
+    unsaved[#unsaved + 1] = self.path
+  end
+  for path, draft in pairs(self.drafts or {}) do
+    release_result_buffer(draft.result_editable, draft.result_buf, "edited")
+    if draft.result_editable then
+      unsaved[#unsaved + 1] = path
+    end
+  end
+  if #unsaved > 0 then
+    table.sort(unsaved)
+    nvim.notify_warn("unsaved merge edits kept in the buffers of: " .. table.concat(unsaved, ", ")
+      .. " (:w now writes without staging)")
+  end
   state.unregister(self.tabpage)
   if not from_autocmd and self.tabpage and vim.api.nvim_tabpage_is_valid(self.tabpage) then
     pcall(vim.api.nvim_set_current_tabpage, self.tabpage)
@@ -2476,6 +2978,7 @@ function Merge:close(from_autocmd)
       pcall(vim.api.nvim_buf_delete, buf, { force = true })
     end
   end
+  events.emit("DiffBanditSessionClose", events.close_data(self))
 end
 
 return Merge

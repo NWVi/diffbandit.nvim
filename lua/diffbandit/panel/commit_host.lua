@@ -25,7 +25,7 @@ function CommitPanel.start(config, queue, opts)
   self.start_diff = opts.start_diff
   self.start_merge = opts.start_merge
   self.panel = {
-    nav_buf = create_buffer("nofile"),
+    nav_buf = create_buffer("nofile", "diffbandit-changes-" .. tostring(self.id)),
     commit_buf = create_buffer("acwrite", "diffbandit-commit-" .. tostring(self.id)),
     message_lines = { "" },
     amend = false,
@@ -34,6 +34,9 @@ function CommitPanel.start(config, queue, opts)
 
   self:show_commit_panel()
   state.register_panel(self)
+  if queue and #(queue.entries or {}) > 0 then
+    queue_host.prefetch_neighbors(self, 0, 20)
+  end
   return self
 end
 
